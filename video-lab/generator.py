@@ -8,10 +8,13 @@ p.add_argument('--bind',required=True,help='Laptop LAN IPv4, e.g. 192.168.137.1'
 p.add_argument('--ffmpeg',default='ffmpeg');p.add_argument('--mediamtx',default='mediamtx')
 p.add_argument('--size',default='640x360',choices=['320x240','640x360','640x480','704x576','1280x720','1920x1080'])
 p.add_argument('--fps',type=int,default=15,choices=[5,10,15,20,25]);p.add_argument('--bitrate',default='512k',choices=['128k','256k','512k','1024k','2048k','4096k'])
+p.add_argument('--clock',action='store_true',help='Overlay UTC timecode for separate framebuffer latency run')
 p.add_argument('--profile',default='baseline',choices=['baseline','main','high']);p.add_argument('--rtsp-port',type=int,default=8554);p.add_argument('--http-port',type=int,default=8766);p.add_argument('--api-port',type=int,default=9997)
 a=p.parse_args();ip=ipaddress.ip_address(a.bind)
 if ip.version!=4 or not (ip.is_loopback or ip in ipaddress.ip_network('10.0.0.0/8') or ip in ipaddress.ip_network('172.16.0.0/12') or ip in ipaddress.ip_network('192.168.0.0/16')):p.error('private LAN IPv4 only')
 workers=[];cache={};lock=threading.Lock();quit=threading.Event()
+def terminate(sig,frame): raise KeyboardInterrupt
+signal.signal(signal.SIGTERM,terminate)
 def launch(cmd):
  x=subprocess.Popen(cmd);workers.append(x);return x
 def snap():
@@ -45,7 +48,9 @@ with tempfile.TemporaryDirectory(prefix='mat-video-') as td:
   launch([a.mediamtx,str(conf)]);time.sleep(2)
   for i in range(1,6):
    # Real-time encoded H.264 synthetic fixtures; no audio, GOP=1s, no B frames.
-   launch([a.ffmpeg,'-hide_banner','-loglevel','warning','-re','-f','lavfi','-i',f'testsrc2=size={a.size}:rate={a.fps}','-vf',f'hue=h={i*35}','-an','-threads','2','-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-profile:v',a.profile,'-pix_fmt','yuv420p','-b:v',a.bitrate,'-minrate',a.bitrate,'-maxrate',a.bitrate,'-bufsize',a.bitrate,'-g',str(a.fps),'-bf','0','-x264-params','scenecut=0:nal-hrd=cbr','-f','rtsp','-rtsp_transport','tcp',f'rtsp://{a.bind}:{a.rtsp_port}/cam{i}'])
+   vf=f'hue=h={i*35}'
+   if a.clock: vf+=r",drawtext=text='%{gmtime\:%H%M%S.%3N}':x=10:y=10:fontsize=30:fontcolor=white:box=1:boxcolor=black"
+   launch([a.ffmpeg,'-hide_banner','-loglevel','warning','-re','-f','lavfi','-i',f'testsrc2=size={a.size}:rate={a.fps}','-vf',vf,'-an','-threads','2','-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-profile:v',a.profile,'-pix_fmt','yuv420p','-b:v',a.bitrate,'-minrate',a.bitrate,'-maxrate',a.bitrate,'-bufsize',a.bitrate,'-g',str(a.fps),'-bf','0','-x264-params','scenecut=0:nal-hrd=cbr','-f','rtsp','-rtsp_transport','tcp',f'rtsp://{a.bind}:{a.rtsp_port}/cam{i}'])
   threading.Thread(target=snap,daemon=True).start()
   server=ThreadingHTTPServer((a.bind,a.http_port),HTTP);server.timeout=1
   print(f'HTTP http://{a.bind}:{a.http_port} RTSP rtsp://{a.bind}:{a.rtsp_port}/cam1',flush=True)
