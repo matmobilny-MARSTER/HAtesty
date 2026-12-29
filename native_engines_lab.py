@@ -8,7 +8,7 @@ import signal_lab as sl
 from adaptive_lab import Cache
 from lab import OUT, FF
 assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('GITHUB_REPOSITORY')=='matmobilny-MARSTER/HAtesty'
-# Five identical-format cameras; rotate IDs for all engines. 10 cycles/engine/quota, 100 total.
+# Five identical-format cameras; rotate IDs for all engines. 10 cycles/engine/quota, 100 across two independent matrix jobs.
 sl.PROFILES=[(f'cam{i}',640,360,15,'512k','baseline') for i in range(5)]
 sl.META={p[0]:dict(width=p[1],height=p[2],fps=p[3],bitrate=p[4],h264=p[5]) for p in sl.PROFILES}
 sl.SCHEDULE=[dict(key=f'cam{i%5}',mode=m,fps=15,rep=i//5+1) for i in range(10) for m in ('mse','webrtc')]
@@ -33,7 +33,7 @@ class Transport:
                     relay.active+=1
                 proc=None
                 try:
-                    proc=sp.Popen([FF,'-nostdin','-hide_banner','-loglevel','error','-rtsp_transport','tcp','-timeout','4000000','-i',f'rtsp://127.0.0.1:{rig.relay[1]}/{key}','-map','0:v:0','-c','copy','-f','mpegts','-flush_packets','1','pipe:1'],stdout=sp.PIPE,stderr=sp.DEVNULL)
+                    proc=sp.Popen([FF,'-nostdin','-hide_banner','-loglevel','error','-rtsp_transport','tcp','-timeout','4000000','-i',f'rtsp://127.0.0.1:{rig.relay[1]}/{key}','-map','0:v:0','-c','copy','-f','mpegts','-muxdelay','0','-muxpreload','0','-flush_packets','1','pipe:1'],stdout=sp.PIPE,stderr=sp.DEVNULL)
                     self.send_response(200);self.send_header('Content-Type','video/mp2t');self.send_header('Connection','close');self.end_headers()
                     self.connection.settimeout(4)
                     # Bound even if client keeps connection open.
@@ -60,6 +60,9 @@ def wait_clear(rig,timeout=4):
         if sl.consumers(rig)==0:return round((time.monotonic()-start)*1000)
         time.sleep(.15)
     return None
+def guest_ready():
+    try:return 'package:' in sl.adb('shell','pm','path','android') and 'Service activity: found' in sl.adb('shell','service','check','activity')
+    except Exception:return False
 def run_native(rig,cg,quota,mode,bridge):
     pkg='test.halab.engines.'+('vlc' if mode=='vlc' else 'codec')
     out=OUT/f'comparison-{quota}-{mode}';out.mkdir(exist_ok=True)
@@ -70,6 +73,7 @@ def run_native(rig,cg,quota,mode,bridge):
         key=f'cam{i%5}';token=f'{quota}-{mode}-{i+1}'
         row={'mode':mode,'cycle':i+1,'key':key,'quota_pct':quota,'pass':False,'measurement_scope':'API19 x86 emulator','transport':'HTTP MPEG-TS remux' if mode=='mediacodec' else 'RTSP TCP requested','target_fps':15}
         try:
+            if not guest_ready():raise RuntimeError('GUEST_SYSTEM_UNAVAILABLE')
             if not installed:raise RuntimeError('APK build/install unavailable')
             if mode=='ffmpeg' and (not (OUT/'native-build/codec-abi.txt').exists() or 'lib/x86/libhalabdemux.so' not in (OUT/'native-build/codec-abi.txt').read_text()):
                 row['reason']='BUILD_BLOCKED_MISSING_JNI';rows.append(row);sl.write_json(out/'cycles.json',rows);print('ENGINE',json.dumps(row),flush=True);continue
@@ -79,7 +83,11 @@ def run_native(rig,cg,quota,mode,bridge):
             sl.adb('logcat','-c')
             uri=(f'http://10.0.2.2:8767/ts/{key}' if mode=='mediacodec' else f'rtsp://10.0.2.2:{rig.relay[1]}/{key}')
             start=time.monotonic();cpu=sl.cpu_stat(cg);row['pss_before_kib']=pss(pkg)
-            sl.adb('shell','am','start','-W','-n',pkg+'/test.halab.engines.Panel','--es','mode',mode,'--es','url',uri,'--es','token',token,timeout=20)
+            launch=sl.adb('shell','am','start','-W','-n',pkg+'/test.halab.engines.Panel','--es','mode',mode,'--es','url',uri,'--es','token',token,timeout=20)
+            (out/f'{i+1}-launch.txt').write_text(launch)
+            if 'Status: ok' not in launch or 'Error:' in launch or 'Exception' in launch:
+                raise RuntimeError('ACTIVITY_LAUNCH_FAILED: '+launch)
+            if not guest_ready():raise RuntimeError('GUEST_SYSTEM_UNAVAILABLE_AFTER_LAUNCH')
             max_clients=0;mem=[];sysmem=[];log='';measure_start=time.monotonic()
             while time.monotonic()-measure_start<20:
                 max_clients=max(max_clients,sl.consumers(rig))
@@ -105,28 +113,41 @@ def run_native(rig,cg,quota,mode,bridge):
                 row['forced_recovery']=True
                 sl.adb('shell','am','force-stop',pkg);wait_clear(rig,18)
         except Exception as e:
-            row['error']=str(e);row['forced_recovery']=True
-            sl.adb('shell','am','force-stop',pkg);wait_clear(rig,18)
+            row['error']=str(e);row['reason']='LAB_INFRASTRUCTURE_ERROR' if 'GUEST_SYSTEM' in str(e) or 'ACTIVITY_LAUNCH_FAILED' in str(e) else 'HARNESS_ERROR';row['forced_recovery']=True
+            try:
+                (out/f'{i+1}-diagnostic.log').write_text(sl.adb('logcat','-d',timeout=15))
+                sl.adb('shell','am','force-stop',pkg);wait_clear(rig,18)
+            except Exception:pass
         rows.append(row);sl.write_json(out/'cycles.json',rows);print('ENGINE',json.dumps(row),flush=True)
     sl.adb('shell','am','force-stop',pkg);wait_clear(rig)
     return rows
 def aggregate(rows):
     groups={}
-    for quota in (200,100):
+    for quota in (int(os.environ['NATIVE_QUOTA']),):
         for mode in ('mse','webrtc','vlc','mediacodec','ffmpeg'):
             rr=[r for r in rows if r.get('quota_pct')==quota and r.get('mode')==mode]
             ok=[r for r in rr if r.get('pass')]
             def med(key):
                 v=[r[key] for r in ok if isinstance(r.get(key),(int,float))]
                 return statistics.median(v) if v else None
-            groups[f'{quota}-{mode}']={'planned':10,'attempted':sum(r.get('reason')!='BUILD_BLOCKED_MISSING_JNI' for r in rr),'blocked':sum(r.get('reason')=='BUILD_BLOCKED_MISSING_JNI' for r in rr),'passed':len(ok),'median_startup_ms_success_only':med('startup_ms'),'median_fps_success_only':med('fps'),'median_release_ms_success_only':med('release_ms'),'median_cpu_pct_one_core':med('cpu_pct_one_core'),'median_app_pss_peak_sample_kib':med('app_pss_peak_sample_kib'),'median_mediaserver_pss_peak_sample_kib':med('mediaserver_pss_peak_sample_kib'),'warm_memory_samples_kib':[r.get('pss_after_kib') for r in rr],'physical_panel':'NOT_TESTED'}
+            groups[f'{quota}-{mode}']={'planned':10,'attempted':sum(r.get('reason') not in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'blocked':sum(r.get('reason') in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'not_recorded':10-len(rr),'passed':len(ok),'median_startup_ms_success_only':med('startup_ms'),'median_fps_success_only':med('fps'),'median_release_ms_success_only':med('release_ms'),'median_cpu_pct_one_core':med('cpu_pct_one_core'),'median_app_pss_peak_sample_kib':med('app_pss_peak_sample_kib'),'median_mediaserver_pss_peak_sample_kib':med('mediaserver_pss_peak_sample_kib'),'warm_memory_samples_kib':[r.get('pss_after_kib') for r in rr],'physical_panel':'NOT_TESTED'}
     return groups
 def main():
     cg=Path(os.environ['PHILIPS_CGROUP']);rig=sl.SignalRig();cache=lab=bridge=None;rows=[]
     try:
         cache=Cache(SimpleNamespace(keys=rig.keys,urls=rig.urls));cache.visible('philips-lab',True);cache.wait_ready(timeout=35)
         lab=sl.Lab(rig,cache,cg);bridge=Transport(rig)
-        for quota in (200,100):
+        for quota in (int(os.environ['NATIVE_QUOTA']),):
+            assert quota in (100,200)
+            # Fresh independent runner per quota; exercise native candidates before Gecko,
+            # whose low-quota WindowManager watchdog previously killed the guest.
+            sp.run(['sudo','systemctl','set-property','--runtime',os.environ['PHILIPS_UNIT'],f'CPUQuota={quota}%'],check=True)
+            q,period=(cg/'cpu.max').read_text().split();assert q!='max' and int(q)*100//int(period)==quota
+            (OUT/'native-cpu.max').write_text((cg/'cpu.max').read_text())
+            for mode in ('ffmpeg','vlc','mediacodec'):
+                rows.extend(run_native(rig,cg,quota,mode,bridge))
+                sl.write_json(OUT/'engine-cycles.json',rows)
+                sl.write_json(OUT/'engine-summary.json',aggregate(rows))
             lab.run(quota)
             go=OUT/f'signal-gecko-{quota}pct'
             gr=json.loads((go/'cycles.json').read_text());samples=json.loads((go/'samples.json').read_text());events=json.loads((go/'events.json').read_text())
@@ -139,16 +160,14 @@ def main():
                         dt=b['host_monotonic_s']-a['host_monotonic_s']
                         if dt>0:row['cpu_pct_one_core']=(b['host_cpu']['usage_usec']-a['host_cpu']['usage_usec'])/1e6/dt*100
                 rows.append(row)
-            # Each native engine uses separate synthetic Activity. No simultaneous Gecko live session.
-            for mode in ('vlc','mediacodec','ffmpeg'):
-                rows.extend(run_native(rig,cg,quota,mode,bridge))
-                sl.write_json(OUT/'engine-cycles.json',rows)
-                sl.write_json(OUT/'engine-summary.json',aggregate(rows))
+            sl.write_json(OUT/'engine-cycles.json',rows)
+            sl.write_json(OUT/'engine-summary.json',aggregate(rows))
         summary=aggregate(rows);print('ENGINE_SUMMARY',json.dumps(summary),flush=True)
-        return 0 if len(rows)==100 and all(r.get('pass') for r in rows) else 1
+        return 0 if len(rows)==50 and all(r.get('pass') for r in rows) else 1
     finally:
         if bridge:bridge.close()
         if lab:lab.close()
         if cache:cache.close()
         rig.close()
 if __name__=='__main__':sys.exit(main())
+

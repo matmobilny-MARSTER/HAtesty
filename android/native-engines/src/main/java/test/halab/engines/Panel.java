@@ -57,13 +57,13 @@ public class Panel extends Activity {
                 byte[] csd=configRtsp(ctx);
                 if(csd!=null && csd.length>0)fmt.setByteBuffer("csd-0",ByteBuffer.wrap(csd));
             }else{
-                extractor=new MediaExtractor();extractor.setDataSource(url);
+                extractor=new MediaExtractor();Log.i("HALABENG","STAGE "+token+" extractor_set_data_source_begin");extractor.setDataSource(url);Log.i("HALABENG","STAGE "+token+" extractor_set_data_source_end tracks="+extractor.getTrackCount());
                 fmt=null;
                 for(int i=0;i<extractor.getTrackCount();i++){MediaFormat f=extractor.getTrackFormat(i);if("video/avc".equals(f.getString("mime"))){extractor.selectTrack(i);fmt=f;break;}}
                 if(fmt==null)throw new IllegalStateException("H264 track missing");
             }
-            codec=MediaCodec.createDecoderByType("video/avc");name=codec.getName();
-            codec.configure(fmt,surface,null,0);codec.start();
+            Log.i("HALABENG","STAGE "+token+" codec_create");codec=MediaCodec.createDecoderByType("video/avc");name=codec.getName();
+            codec.configure(fmt,surface,null,0);codec.start();Log.i("HALABENG","STAGE "+token+" codec_started "+name);
             ByteBuffer[] input=codec.getInputBuffers(); MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
             boolean eos=false;
             while(!stop){

@@ -14,6 +14,10 @@ jobs:
     if: github.repository == 'matmobilny-MARSTER/HAtesty' && github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        quota: [200, 100]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,9 +26,11 @@ jobs:
         env:
           SIGNAL_SWEEP: '1'
           NATIVE_ENGINES: '1'
+          NATIVE_QUOTA: ${{ matrix.quota }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-engines-api19-results
+          name: native-engines-api19-results-${{ matrix.quota }}pct
           path: results/
           retention-days: 7
+
