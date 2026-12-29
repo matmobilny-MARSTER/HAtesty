@@ -5,9 +5,10 @@ mkdir -p results .build/classes .build/dex
 (free -m; nproc; df -h .; ls -l /dev/kvm || true) | tee results/host.txt
 if ! test -c /dev/kvm; then echo 'KVM unavailable; refusing slow CPU emulation' | tee results/blocked.txt; exit 1; fi
 sudo chmod 0666 /dev/kvm
+if ! command -v ffmpeg >/dev/null; then sudo apt-get update -qq; sudo apt-get install -y --no-install-recommends ffmpeg; fi
 SDK="${ANDROID_HOME:?Android SDK missing}"
 export PATH="$SDK/emulator:$SDK/platform-tools:$SDK/cmdline-tools/latest/bin:$PATH"
-sdkmanager --install 'system-images;android-19;default;x86' 'platforms;android-19' >results/sdk.log 2>&1 || { tail -50 results/sdk.log; exit 1; }
+sdkmanager --install 'emulator' 'platform-tools' 'build-tools;35.0.0' 'system-images;android-19;default;x86' 'platforms;android-19' >results/sdk.log 2>&1 || { tail -50 results/sdk.log; exit 1; }
 printf 'no\n' | avdmanager create avd --force --name philips_api19 --package 'system-images;android-19;default;x86' --device 'Nexus 7'
 CFG="$HOME/.android/avd/philips_api19.avd/config.ini"
 python3 - "$CFG" <<'PY'
