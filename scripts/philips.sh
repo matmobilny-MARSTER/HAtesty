@@ -8,7 +8,10 @@ sudo chmod 0666 /dev/kvm
 if ! command -v ffmpeg >/dev/null; then sudo apt-get update -qq; sudo apt-get install -y --no-install-recommends ffmpeg; fi
 SDK="${ANDROID_HOME:?Android SDK missing}"
 export PATH="$SDK/emulator:$SDK/platform-tools:$SDK/cmdline-tools/latest/bin:$PATH"
-sdkmanager --install 'emulator' 'platform-tools' 'build-tools;35.0.0' 'system-images;android-19;default;x86' 'platforms;android-19' >results/sdk.log 2>&1 || { tail -50 results/sdk.log; exit 1; }
+sdkmanager --install 'emulator' 'platform-tools' 'build-tools;35.0.0' 'system-images;android-19;default;x86' 'platforms;android-19' 'platforms;android-33' 'build-tools;33.0.1' >results/sdk.log 2>&1 || { tail -50 results/sdk.log; exit 1; }
+gecko_build=0
+bash scripts/gecko-build.sh || gecko_build=$?
+echo "Gecko build status=$gecko_build" | tee results/gecko-build-status.txt
 export ANDROID_AVD_HOME="$PWD/.lab-avd"
 mkdir -p "$ANDROID_AVD_HOME"
 printf 'no\n' | avdmanager create avd --force --name philips_api19 --path "$ANDROID_AVD_HOME/philips_api19.avd" --package 'system-images;android-19;default;x86' --device 'Nexus 7'
@@ -65,6 +68,7 @@ jar cf .build/code.jar -C .build/classes .
 keytool -genkeypair -keystore .build/lab.keystore -storepass android -keypass android -alias lab -keyalg RSA -keysize 2048 -validity 30 -dname CN=Lab -storetype JKS >/dev/null 2>&1
 "$BT/apksigner" sign --ks .build/lab.keystore --ks-pass pass:android --key-pass pass:android --out .build/lab.apk .build/aligned.apk
 adb install .build/lab.apk
+if [[ "$gecko_build" == 0 ]]; then adb install .build/gecko.apk | tee results/gecko-install.txt; grep -q Success results/gecko-install.txt || gecko_build=1; fi
 python3 android/fixture.py >results/fixture.log 2>&1 &
 FIX=$!
 for i in $(seq 1 30); do if curl -fsS http://127.0.0.1:8765/ >/dev/null; then break; fi; sleep 1; done
@@ -97,10 +101,52 @@ for quota in 200 100; do
   unset last
   adb logcat -d -s HALAB:I >"$out/halab.log"
   cat "$CG/cpu.stat" >"$out/host-cpu-after.txt"
-  adb shell screencap -p /sdcard/halab.png && adb pull /sdcard/halab.png "$out/panel.png" || true
+  adb exec-out screencap -p >"$out/panel.png" || true
   cat "$out/halab.log"
   for marker in LAB_JPEG_PASS LAB_H264_PASS 'LAB_RELEASE_DOM 0' LAB_NATIVE_PASS LAB_NATIVE_RELEASE; do
     if ! grep -q "$marker" "$out/halab.log"; then echo "Missing $marker" | tee -a "$out/failures.txt"; status=1; fi
   done
+done
+# GeckoView uses the same quota and guest, but a separate, public synthetic APK.
+if [[ "$gecko_build" != 0 ]]; then
+  echo 'LAB_GECKO_BUILD_OR_INSTALL_FAILED' | tee results/gecko-blocked.txt
+  exit 1
+fi
+# Baseline WebView failures remain recorded; the overall run is still not all-pass.
+for quota in 200 100; do
+  out="results/gecko-${quota}pct"
+  mkdir -p "$out"
+  sudo systemctl set-property --runtime "$UNIT" CPUQuota="${quota}%"
+  cat "$CG/cpu.max" | tee "$out/cpu.max"
+  adb shell am force-stop test.halab.panel
+  adb shell am force-stop test.halab.gecko
+  adb logcat -c
+  cat "$CG/cpu.stat" >"$out/host-cpu-before.txt"
+  adb shell am start -W -n test.halab.gecko/.Panel --es profile "g$quota" | tee "$out/start.txt"
+  ready=0
+  for i in $(seq 1 50); do
+    if grep -Fq "GECKO_REPORT g$quota LAB_JPEG_PASS" results/fixture.log; then ready=1; break; fi
+    sleep 1
+  done
+  adb shell dumpsys meminfo test.halab.gecko >"$out/mem-jpeg.txt"
+  adb shell dumpsys cpuinfo >"$out/cpu-jpeg.txt"
+  adb exec-out screencap -p >"$out/jpeg.png" || true
+  if [[ "$ready" == 1 ]]; then
+    adb shell input tap 100 30
+    sleep 4
+    adb shell dumpsys meminfo test.halab.gecko >"$out/mem-video.txt"
+    adb shell dumpsys cpuinfo >"$out/cpu-video.txt"
+    adb exec-out screencap -p >"$out/video.png" || true
+    sleep 20
+  fi
+  adb shell dumpsys meminfo test.halab.gecko >"$out/mem-post.txt"
+  adb shell dumpsys cpuinfo >"$out/cpu-post.txt"
+  adb logcat -d >"$out/logcat.txt"
+  cat "$CG/cpu.stat" >"$out/host-cpu-after.txt"
+  grep -F "GECKO_REPORT g$quota " results/fixture.log | tee "$out/report.txt" || true
+  for marker in LAB_JPEG_PASS LAB_H264_PASS 'LAB_RELEASE_DOM 0'; do
+    if ! grep -q "$marker" "$out/report.txt"; then echo "Missing $marker" | tee -a "$out/failures.txt"; status=1; fi
+  done
+  adb shell am force-stop test.halab.gecko
 done
 exit "$status"
