@@ -15,9 +15,9 @@ for abi in x86 armeabi-v7a; do
   out="$root/.build/ffmpeg/$abi"; dest="$root/app/src/integrated/jniLibs/$abi"; mkdir -p "$out" "$dest"
   (
   cd "$out"
-  "$SRC/configure" --target-os=android --arch="$arch" --enable-cross-compile --cc="$NDK/bin/${triple}19-clang" --ar="$NDK/bin/llvm-ar" --ranlib="$NDK/bin/llvm-ranlib" --nm="$NDK/bin/llvm-nm" --strip="$NDK/bin/llvm-strip" --sysroot="$NDK/sysroot" --disable-programs --disable-doc --disable-debug --disable-autodetect --disable-avdevice --disable-avfilter --disable-swscale --disable-swresample --disable-everything --enable-avformat --enable-avcodec --enable-avutil --enable-network --enable-demuxer=rtsp,sdp,rtp --enable-protocol=tcp,udp,rtp --enable-parser=h264 --enable-bsf=h264_mp4toannexb --disable-gpl --disable-nonfree --enable-pic --enable-static --disable-shared --disable-asm
+  "$SRC/configure" --target-os=android --arch="$arch" --enable-cross-compile --cc="$NDK/bin/${triple}19-clang" --ar="$NDK/bin/llvm-ar" --ranlib="$NDK/bin/llvm-ranlib" --nm="$NDK/bin/llvm-nm" --strip="$NDK/bin/llvm-strip" --sysroot="$NDK/sysroot" --disable-programs --disable-doc --disable-debug --disable-autodetect --disable-avdevice --disable-avfilter --enable-swscale --disable-swresample --disable-everything --enable-avformat --enable-avcodec --enable-avutil --enable-network --enable-demuxer=rtsp,sdp,rtp --enable-protocol=tcp,udp,rtp --enable-parser=h264 --enable-decoder=h264 --enable-bsf=h264_mp4toannexb --disable-gpl --disable-nonfree --enable-pic --enable-static --disable-shared --disable-asm
   make -j2
-  "$NDK/bin/${triple}19-clang" -shared -fPIC -I"$SRC" -I"$out" "$root/native/demux.c" -L"$out/libavformat" -L"$out/libavcodec" -L"$out/libavutil" -lavformat -lavcodec -lavutil -lm -lz -landroid -llog -o "$dest/libhalabdemux.so"
+  "$NDK/bin/${triple}19-clang" -shared -fPIC -I"$SRC" -I"$out" "$root/native/demux.c" -L"$out/libavformat" -L"$out/libavcodec" -L"$out/libavutil" -L"$out/libswscale" -lavformat -lavcodec -lswscale -lavutil -lm -lz -landroid -llog -o "$dest/libhalabdemux.so"
   "$NDK/bin/llvm-readelf" -h -d "$dest/libhalabdemux.so" > "$root/results/integrated-${abi}-elf.txt"
   cp config.h "$root/results/integrated-${abi}-config.h"
   )

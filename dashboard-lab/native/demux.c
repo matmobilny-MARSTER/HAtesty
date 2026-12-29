@@ -5,6 +5,9 @@
 #include <libavformat/avformat.h>
 #include <libavcodec/bsf.h>
 #include <libavutil/time.h>
+#include <libavcodec/avcodec.h>
+#include <libswscale/swscale.h>
+#include <android/native_window_jni.h>
 typedef struct { AVFormatContext *fmt; AVBSFContext *bsf; AVPacket *pkt; int video; int64_t deadline, pts; } Input;
 static int interrupt(void *p){Input *x=p;return av_gettime_relative()>x->deadline;}
 static void destroy(Input *x){if(!x)return;av_packet_free(&x->pkt);av_bsf_free(&x->bsf);avformat_close_input(&x->fmt);free(x);}
@@ -69,3 +72,70 @@ JNIEXPORT jint JNICALL FN(heightRtsp)(JNIEnv *e,jclass c,jlong p){Input *x=(Inpu
 JNIEXPORT void JNICALL FN(closeRtsp)(JNIEnv *e,jclass c,jlong p){Input *x=(Input*)(intptr_t)p;x->deadline=av_gettime_relative()+1000000;destroy(x);}
 
 
+
+/* Independent software H.264 decoder. One worker owns Input, codec and window.
+ * Reopening RTSP on a mode transition ensures fresh parameter sets/keyframes. */
+typedef struct {
+    Input *input; AVCodecContext *decoder; AVFrame *frame;
+    struct SwsContext *scale; ANativeWindow *window; int w,h,pending;
+} Cpu;
+static void cpu_destroy(Cpu *x){
+    if(!x)return;
+    sws_freeContext(x->scale);av_frame_free(&x->frame);
+    avcodec_free_context(&x->decoder);
+    if(x->window)ANativeWindow_release(x->window);
+    if(x->input){x->input->deadline=av_gettime_relative()+1000000;destroy(x->input);}
+    free(x);
+}
+JNIEXPORT jlong JNICALL FN(openCpu)(JNIEnv *e,jclass c,jstring url,jobject surface){
+    Cpu *x=calloc(1,sizeof *x);if(!x)return 0;
+    x->input=(Input*)(intptr_t)FN(openRtsp)(e,c,url);
+    if(!x->input)goto fail;
+    const AVCodec *dec=avcodec_find_decoder(AV_CODEC_ID_H264);
+    if(!dec)goto fail;
+    x->decoder=avcodec_alloc_context3(dec);x->frame=av_frame_alloc();
+    x->window=ANativeWindow_fromSurface(e,surface);
+    if(!x->decoder||!x->frame||!x->window)goto fail;
+    if(avcodec_parameters_to_context(x->decoder,x->input->bsf->par_out)<0)goto fail;
+    x->decoder->thread_count=2;x->decoder->thread_type=FF_THREAD_SLICE;
+    if(avcodec_open2(x->decoder,dec,NULL)<0)goto fail;
+    return (jlong)(intptr_t)x;
+fail:cpu_destroy(x);return 0;
+}
+static int cpu_render(Cpu *x){
+    AVFrame *f=x->frame;
+    if(f->width<1||f->height<1||f->width>1920||f->height>1080)return -5;
+    if(x->w!=f->width||x->h!=f->height){
+        if(ANativeWindow_setBuffersGeometry(x->window,f->width,f->height,WINDOW_FORMAT_RGBA_8888)<0)return -6;
+        x->w=f->width;x->h=f->height;
+    }
+    x->scale=sws_getCachedContext(x->scale,f->width,f->height,f->format,
+        f->width,f->height,AV_PIX_FMT_RGBA,SWS_FAST_BILINEAR,NULL,NULL,NULL);
+    if(!x->scale)return -7;
+    ANativeWindow_Buffer b;
+    if(ANativeWindow_lock(x->window,&b,NULL)<0)return -8;
+    int result=-9;
+    if(b.bits&&b.width>=f->width&&b.height>=f->height&&b.stride>=f->width&&b.format==WINDOW_FORMAT_RGBA_8888){
+        uint8_t *dst[4]={(uint8_t*)b.bits,NULL,NULL,NULL};int stride[4]={b.stride*4,0,0,0};
+        result=sws_scale(x->scale,(const uint8_t * const*)f->data,f->linesize,0,f->height,dst,stride)==f->height?1:-9;
+    }
+    if(ANativeWindow_unlockAndPost(x->window)<0)return -10;
+    return result;
+}
+/* At most one packet read and one frame posted per call. Keep an EAGAIN
+ * packet until accepted; do not silently discard it or leak references. */
+JNIEXPORT jint JNICALL FN(stepCpu)(JNIEnv *e,jclass c,jlong p){
+    Cpu *x=(Cpu*)(intptr_t)p;if(!x)return -1;
+    int rc=avcodec_receive_frame(x->decoder,x->frame);
+    if(rc==0){int result=cpu_render(x);av_frame_unref(x->frame);return result;}
+    if(rc!=AVERROR(EAGAIN))return -2;
+    if(!x->pending){
+        if(next_packet(x->input)<0)return -3;
+        x->pending=1;
+    }
+    rc=avcodec_send_packet(x->decoder,x->input->pkt);
+    if(rc==AVERROR(EAGAIN))return 0;
+    av_packet_unref(x->input->pkt);x->pending=0;
+    return rc<0?-4:0;
+}
+JNIEXPORT void JNICALL FN(closeCpu)(JNIEnv *e,jclass c,jlong p){cpu_destroy((Cpu*)(intptr_t)p);}

@@ -10,6 +10,7 @@ PKG="test.halab.dashboard.integrated"
 def main():
  p=argparse.ArgumentParser()
  p.add_argument("--out",required=True);p.add_argument("--cgroup",required=True);p.add_argument("--quota",type=int,required=True);p.add_argument("--cycles",type=int,default=10)
+ p.add_argument("--scenario",choices=("mediacodec","cpu","fault_hw","recover","fault_cpu","normal"),default="mediacodec")
  a=p.parse_args();out=Path(a.out);out.mkdir(parents=True,exist_ok=True)
  def adb(*args,timeout=20):
   return sp.run(["adb","-s","emulator-5554",*map(str,args)],capture_output=True,text=True,check=True,timeout=timeout).stdout.replace("\r","")
@@ -62,7 +63,7 @@ def main():
   adb("shell","am","force-stop",PKG)
   assert "Success" in adb("install","-r","results/apks/dashboard-integrated.apk",timeout=120)
   adb("logcat","-c")
-  launch=adb("shell","am","start","-W","-n",PKG+"/test.halab.dashboard.Panel","--es","base","http://10.0.2.2:8767","--es","run",run,"--es","rtsp",f"rtsp://10.0.2.2:{relay[1]}")
+  launch=adb("shell","am","start","-W","-n",PKG+"/test.halab.dashboard.Panel","--es","base","http://10.0.2.2:8767","--es","run",run,"--es","rtsp",f"rtsp://10.0.2.2:{relay[1]}","--es","decoder_test",a.scenario)
   (out/"launch.txt").write_text(launch);assert "Status: ok" in launch
   if not wait(lambda:jpeg_rounds()>=1,25):raise RuntimeError("initial grid missing")
   time.sleep(3)
@@ -77,9 +78,75 @@ def main():
   n=jpeg_rounds();baseline=pss(PKG)
   idle_ok=consumer_count()==0 and bool(wait(lambda:jpeg_rounds()>n,20)) and consumer_count()==0
   if not idle_ok:raise RuntimeError("idle JPEG gate failed")
+  def fault_cycle(i,camera,token,row):
+   scenario=a.scenario
+   expected={"cpu":["CPU"],"normal":["CPU"],"fault_hw":["MEDIACODEC","CPU"],"recover":["MEDIACODEC","CPU","MEDIACODEC"],"fault_cpu":["MEDIACODEC","CPU"]}[scenario]
+   jpeg_before=jpeg_rounds();start=time.monotonic();c0=cpu();tap(136+250*camera,520)
+   samples=[];apps=[];media=[];touch=None
+   def trace():
+    L=log()
+    modes=re.findall(r"PRESENT "+re.escape(token)+r" mode=(\S+) codec=(\S+) phase_ms=(\d+)",L)
+    return L,modes
+   def sample():
+    n=consumer_count();sel=selected_count(f"cam{camera}")
+    samples.append((n,sel))
+    v=pss(PKG);m=pss("mediaserver")
+    if v is not None:apps.append(v)
+    if m is not None:media.append(m)
+   deadline=time.monotonic()+32
+   while time.monotonic()<deadline:
+    L,modes=trace();sample()
+    if [m[0] for m in modes]==expected:break
+    if "END "+token in L:break
+    time.sleep(.15)
+   else:raise RuntimeError("phase timeout")
+   if scenario!="fault_cpu" and [m[0] for m in modes]==expected:
+    touch=toggle();until=time.monotonic()+3
+    while time.monotonic()<until:sample();time.sleep(.15)
+    screenshot("live-"+str(i)+".png");tap(1110,715)
+   end=wait(lambda:re.search(r"END "+re.escape(token)+r" reason=(\S+) fps=([\d.]+) frames=(\d+) release_ms=(-?\d+) clean=(\w+) direct=(\w+) codec=(\S+)",log()),12)
+   if not end:raise RuntimeError("no release result")
+   L,modes=trace()
+   switches=re.findall(r"SWITCH "+re.escape(token)+r" from=(\S+) to=(\S+) reason=([^\n]+)",L)
+   releases=re.findall(r"RELEASE "+re.escape(token)+r" mode=(\S+) clean=(\w+)",L)
+   phases=re.findall(r"PHASE_END "+re.escape(token)+r" mode=(\S+) frames=(\d+) fps=([\d.]+)",L)
+   first=re.search(r"FIRST "+re.escape(token)+r" startup_ms=(\d+) codec=(\S+)",L)
+   actual=[x[0] for x in modes]
+   expected_switches={"cpu":[],"normal":[("MEDIACODEC","CPU")],"fault_hw":[("MEDIACODEC","CPU")],"recover":[("MEDIACODEC","CPU"),("CPU","MEDIACODEC")],"fault_cpu":[("MEDIACODEC","CPU")]}[scenario]
+   # A release marker must precede every switch. Verify event order, not merely presence.
+   event_re=r"(RELEASE|SWITCH) "+re.escape(token)+r" (?:mode=|from=)(\S+)"
+   events=re.findall(event_re,L)
+   order_ok=all(j>0 and events[j-1]==("RELEASE",x[1]) for j,x in enumerate(events) if x[0]=="SWITCH")
+   row.update(scenario=scenario,presented_modes=modes,switches=switches,releases=releases,phases=phases,
+    release_before_switch=order_ok,cpu_posted="CPU_POSTED "+token in L,
+    reason=end[1],fps=float(end[2]),frames=int(end[3]),release_ms=int(end[4]),clean=end[5]=="true",direct=end[6]=="true",
+    startup_ms=int(first[1]) if first else None,codec=first[2] if first else None,
+    max_consumers=max((n for n,_ in samples),default=0),selected_only=all(n==sel for n,sel in samples),
+    live_app_pss_peak_kib=max(apps,default=None),live_mediaserver_pss_peak_kib=max(media,default=None),
+    live_touch_ms=touch,host_cpu_pct_one_core=(cpu()-c0)/1e6/(time.monotonic()-start)*100)
+   row["grid_returned"]=bool(wait(lambda:"GRID "+token in log(),5))
+   row["consumer_cleared"]=bool(wait(lambda:consumer_count()==0,5))
+   row["jpeg_resumed"]=bool(wait(lambda:jpeg_rounds()>jpeg_before,10))
+   row["after"]=consumer_count();row["post_close_pss_kib"]=pss(PKG);row["grid_touch_ms"]=toggle()
+   row["pass"]=all([actual==expected,[(x[0],x[1]) for x in switches]==expected_switches,order_ok,
+    row["cpu_posted"],row["clean"],all(x[1]=="true" for x in releases),row["selected_only"],
+    row["max_consumers"]<=1,row["consumer_cleared"],row["after"]==0,row["grid_returned"],row["jpeg_resumed"],
+    row["grid_touch_ms"] is not None,row["startup_ms"] is not None,
+    sum(int(x[1]) for x in phases if x[0]=="CPU")>=3,
+    row["reason"]==("decode_error" if scenario=="fault_cpu" else "closed"),
+    scenario=="fault_cpu" or (touch is not None and 0<=row["release_ms"]<=8000)])
+   return row
   for i in range(1,a.cycles+1):
    camera=(i-1)%5;token=f"?run={run} cycle={i}"
    row={"cycle":i,"camera":camera,"quota_pct":a.quota,"scope":"X86_API19_PROXY","pass":False,"before":consumer_count(),"idle_pss_kib":pss(PKG)}
+   if a.scenario!="mediacodec":
+    try:
+     if row["before"]!=0:raise RuntimeError("prior live consumer")
+     fault_cycle(i,camera,token,row)
+    except Exception as e:row["error"]=str(e)
+    rows.append(row);print("FALLBACK_CYCLE",json.dumps(row),flush=True);(out/"cycles.json").write_text(json.dumps(rows,indent=2))
+    if not row["pass"]:break
+    continue
    try:
     if row["before"]!=0:raise RuntimeError("prior live consumer")
     start=time.monotonic();c0=cpu();tap(136+250*camera,520)
@@ -121,7 +188,7 @@ def main():
   def med(k):
    v=[r[k] for r in good if isinstance(r.get(k),(float,int))]
    return statistics.median(v) if v else None
-  summary={"quota_pct":a.quota,"planned":a.cycles,"attempted":len(rows),"passed":len(good),"idle_pss_kib":baseline,"physical_panel":"NOT_TESTED",
+  summary={"scenario":a.scenario,"quota_pct":a.quota,"planned":a.cycles,"attempted":len(rows),"passed":len(good),"idle_pss_kib":baseline,"physical_panel":"NOT_TESTED",
            **{k:med(k) for k in ("startup_ms","fps","release_ms","host_cpu_pct_one_core","live_app_pss_peak_kib","live_mediaserver_pss_peak_kib","live_touch_ms","grid_touch_ms","post_close_pss_kib")}}
   (out/"summary.json").write_text(json.dumps(summary,indent=2));print("INTEGRATED_SUMMARY",json.dumps(summary),flush=True)
   return 0 if len(good)==a.cycles else 1

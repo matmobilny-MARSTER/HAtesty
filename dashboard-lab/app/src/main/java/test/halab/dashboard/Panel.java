@@ -106,7 +106,9 @@ public final class Panel extends Activity {
  void openLive(int camera){
    if(stopped||player!=null||rtspBase==null||!rtspBase.matches("rtsp://[0-9.]+:[0-9]+"))return;
    liveActive=true;final int id=++liveSeq;final String token=query+" cycle="+id;
-   player=new LivePlayer(this,rtspBase+"/cam"+camera,token,p->{
+   String cpuBase=getIntent().getStringExtra("rtsp_cpu");
+   if(cpuBase==null||!cpuBase.matches("rtsp://[0-9.]+:[0-9]+"))cpuBase=rtspBase;
+   player=new LivePlayer(this,rtspBase+"/cam"+camera,cpuBase+"/cam"+camera,token,getIntent().getStringExtra("decoder_test"),p->{
      if(player!=p)return;
      if(!stopped){((HybridLayout)root).hidePlayer(p);player=null;liveActive=false;nextJpeg=0;canvas.invalidate();android.util.Log.i("MATLIVE","GRID "+token);}
    });
