@@ -1,0 +1,57 @@
+name: Physical lab synthetic fixture smoke (not Philips)
+on:
+  push:
+    branches: ['lab/physical-philips-video']
+    paths: ['.github/workflows/physical-fixture-smoke.yml','video-lab/generator.py','video-lab/*.ps1']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          set -euxo pipefail
+          mkdir -p smoke
+          if ! command -v ffmpeg; then sudo apt-get update -qq; sudo apt-get install -y --no-install-recommends ffmpeg; fi
+          curl -fsSL --retry 2 https://github.com/bluenviron/mediamtx/releases/download/v1.11.3/mediamtx_v1.11.3_linux_amd64.tar.gz | tar -xz -C smoke mediamtx
+          python3 -m py_compile video-lab/generator.py
+          pwsh -NoProfile -Command '$errorsFound=$false; Get-ChildItem video-lab/*.ps1 | ForEach-Object { $tokens=$null; $err=$null; [System.Management.Automation.Language.Parser]::ParseFile($_.FullName,[ref]$tokens,[ref]$err) | Out-Null; if($err){$err | Out-String | Write-Host; $errorsFound=$true} }; if($errorsFound){exit 1}'
+          python3 video-lab/generator.py --bind 127.0.0.1 --mediamtx "$PWD/smoke/mediamtx" --fps 15 --clock >smoke/generator.log 2>&1 &
+          pid=$!
+          trap 'kill -TERM "$pid" || true; wait "$pid" || true' EXIT
+          for i in $(seq 1 50); do
+            kill -0 "$pid"
+            if curl -fsS http://127.0.0.1:8766/status > smoke/status-before.json && curl -fsS http://127.0.0.1:8766/cam5.jpg -o smoke/cam5.jpg; then break; fi
+            sleep 1
+          done
+          python3 -c 'import json; d=json.load(open("smoke/status-before.json")); assert d["total"]==0 and len(d["counts"])==5, d'
+          for i in $(seq 1 5); do
+            curl -fsS "http://127.0.0.1:8766/cam$i.jpg" -o "smoke/cam$i.jpg"
+            ffprobe -v error -show_entries stream=codec_name,width,height -of json "smoke/cam$i.jpg"
+          done
+          timeout 20 ffmpeg -hide_banner -loglevel error -rtsp_transport tcp -i rtsp://127.0.0.1:8554/cam1 -t 5 -f null - >smoke/reader.log 2>&1 &
+          reader=$!
+          sleep 2
+          curl -fsS http://127.0.0.1:8766/status > smoke/status-playing.json
+          python3 -c 'import json; d=json.load(open("smoke/status-playing.json")); assert d["total"]==1 and d["counts"]["cam1"]==1,d'
+          wait "$reader"
+          sleep 2
+          curl -fsS http://127.0.0.1:8766/status > smoke/status-after.json
+          python3 -c 'import json; d=json.load(open("smoke/status-after.json")); assert d["total"]==0,d'
+          echo 'SYNTHETIC_LAPTOP_SOURCE_ONLY_NO_RK3188' > smoke/result.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: synthetic-fixture-smoke
+          path: |
+            smoke/*.json
+            smoke/*.txt
+            smoke/*.jpg
+            smoke/*.log
+          retention-days: 3
