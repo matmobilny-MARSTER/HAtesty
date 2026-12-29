@@ -57,6 +57,7 @@ def main():
             adb("logcat","-c") if a.kind=="X86_API19_PROXY" else None
             before=hostcpu();begin=time.monotonic()
             start=adb("shell","am","start","-W","-n",pkg+"/test.halab.dashboard.Panel","--es","base",a.base,"--es","run",run);(d/"start.txt").write_text(start)
+            if "Error:" in start or "Exception" in start or "Status: ok" not in start:raise RuntimeError("Activity launch failed: "+start)
             ready=None
             for _ in range(25):
                 rr=report(run)
@@ -65,11 +66,16 @@ def main():
                 time.sleep(1)
             if ready is None:raise RuntimeError("no initial model and JPEG render")
             result["startup_proxy_ms"]=(ready-begin)*1000
+            focus=shell("dumpsys","window","windows");(d/"window-before.txt").write_text(focus)
+            adb("shell","screencap","-p","/data/local/tmp/matdash.png",check=False);adb("pull","/data/local/tmp/matdash.png",d/"screen-before.png",check=False)
+            if "mCurrentFocus" in focus and not any(pkg in line for line in focus.splitlines() if "mCurrentFocus" in line):
+                raise RuntimeError("Dashboard not focused; inspect system overlay in screen-before.png")
             samples=[];prev={};tapresults=[];next_tap=ready+3;next_sample=ready;deadline=ready+a.seconds
             while time.monotonic()<deadline:
                 if len(tapresults)<a.taps and time.monotonic()>=next_tap:
                     old=report(run)["seq"];t=time.monotonic()
-                    adb("shell","input","tap",round(w*160/1280),round(hh*120/800))
+                    tap_output=adb("shell","input","tap",round(w*160/1280),round(hh*120/800))
+                    if re.search(r"Error|Exception|usage:",tap_output,re.I):raise RuntimeError("ADB tap failed: "+tap_output)
                     mark=None;action=None
                     while time.monotonic()-t<4:
                         events=report(run)["events"]
@@ -78,7 +84,7 @@ def main():
                         if mark and action:break
                         time.sleep(.15)
                     # host monotonic same fixture machine in CI and documented physical procedure
-                    tapresults.append({"seq":old+1,"tap_dispatch_to_render_ms":(mark["t"]-t)*1000 if mark and action else None,"service_to_render_ms":(mark["t"]-action["t"])*1000 if mark and action else None})
+                    tapresults.append({"seq":old+1,"adb_output":tap_output,"tap_dispatch_to_render_ms":(mark["t"]-t)*1000 if mark and action else None,"service_to_render_ms":(mark["t"]-action["t"])*1000 if mark and action else None})
                     next_tap=time.monotonic()+3
                 if time.monotonic()>=next_sample:
                     s,prev=sample(pkg,prev);samples.append(s);next_sample=time.monotonic()+4
@@ -103,3 +109,4 @@ def main():
     (out/"summary.json").write_text(json.dumps({"device":props,"screen":[w,hh],"kind":a.kind,"results":summaries},indent=2))
     return 0 if all(x["pass"] for x in summaries) else 1
 if __name__=="__main__":raise SystemExit(main())
+

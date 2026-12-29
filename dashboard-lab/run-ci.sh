@@ -37,6 +37,11 @@ test "$(timeout 10 adb shell getprop sys.boot_completed | tr -d '\r')" = 1
 adb shell wm size 1280x800
 adb shell wm density 160
 adb shell input keyevent 82
+# KitKat's first-use immersive confirmation overlays all apps and consumes touch.
+# Only this disposable CI emulator is modified, never the physical panel.
+adb shell settings put secure immersive_mode_confirmations confirmed
+adb shell settings get secure immersive_mode_confirmations | tr -d '\r' | tee results/immersive-confirmation.txt
+grep -qx confirmed results/immersive-confirmation.txt
 adb shell getprop >results/guest-properties.txt
 adb shell cat /proc/meminfo >results/guest-memory.txt
 python3 fixture.py >results/fixture.log 2>&1 &
@@ -54,3 +59,4 @@ for quota in 200 100; do
   python3 measure.py --kind X86_API19_PROXY --serial emulator-5554 --base http://10.0.2.2:8767 --apks results/apks --out "results/quota-$quota" --quota "$quota" --cgroup "$CG" --modes "${order[@]}" || status=1
 done
 exit "$status"
+
