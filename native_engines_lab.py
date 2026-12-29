@@ -9,15 +9,21 @@ from adaptive_lab import Cache
 from lab import OUT, FF
 assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('GITHUB_REPOSITORY')=='matmobilny-MARSTER/HAtesty'
 # Five identical-format cameras; rotate IDs for all engines. 10 cycles/engine/quota, 120 across two independent matrix jobs.
-sl.PROFILES=[(f'cam{i}',640,360,15,'512k','baseline') for i in range(5)]
+QUALIFICATION=os.environ.get('NATIVE_QUALIFICATION','full')
+assert QUALIFICATION in ('full','focus','resolution')
+RESOLUTION=QUALIFICATION=='resolution'
+sl.PROFILES=([( 'cam0',640,360,15,'512k','baseline'),
+              ( 'cam1',1280,720,15,'1500k','baseline'),
+              ( 'cam2',1280,720,25,'2500k','baseline'),
+              ( 'cam3',1920,1080,15,'3000k','baseline'),
+              ( 'cam4',1920,1080,25,'4500k','baseline')]
+             if RESOLUTION else [(f'cam{i}',640,360,15,'512k','baseline') for i in range(5)])
 sl.META={p[0]:dict(width=p[1],height=p[2],fps=p[3],bitrate=p[4],h264=p[5]) for p in sl.PROFILES}
 sl.SCHEDULE=[dict(key=f'cam{i%5}',mode=m,fps=15,rep=i//5+1) for i in range(10) for m in ('mse','webrtc')]
 sl.N=len(sl.SCHEDULE)
-QUALIFICATION=os.environ.get('NATIVE_QUALIFICATION','full')
-assert QUALIFICATION in ('full','focus')
-FOCUS=QUALIFICATION=='focus'
+FOCUS=QUALIFICATION in ('focus','resolution')
 NATIVE_CYCLES=50 if FOCUS else 10
-NATIVE_MODES=('ffmpeg','ffmpeg_direct') if FOCUS else ('ffmpeg','ffmpeg_direct','vlc','mediacodec')
+NATIVE_MODES=('ffmpeg_direct',) if RESOLUTION else (('ffmpeg','ffmpeg_direct') if FOCUS else ('ffmpeg','ffmpeg_direct','vlc','mediacodec'))
 original_sample=sl.sample
 def sample(cg,phase,cycle,with_pss=False):
     return original_sample(cg,phase,cycle,with_pss or phase=='playing')
@@ -86,7 +92,7 @@ def run_native(rig,cg,quota,mode,bridge):
     rows=[]
     for i in range(NATIVE_CYCLES):
         key=f'cam{i%5}';token=f'{quota}-{mode}-{i+1}'
-        row={'mode':mode,'cycle':i+1,'key':key,'quota_pct':quota,'pass':False,'measurement_scope':'API19 x86 emulator','transport':'HTTP MPEG-TS remux' if mode=='mediacodec' else 'RTSP TCP requested','target_fps':15}
+        row={'mode':mode,'cycle':i+1,'key':key,'quota_pct':quota,'pass':False,'measurement_scope':'API19 x86 emulator','transport':'HTTP MPEG-TS remux' if mode=='mediacodec' else 'RTSP TCP requested','target_fps':sl.META[key]['fps'],'width':sl.META[key]['width'],'height':sl.META[key]['height'],'bitrate':sl.META[key]['bitrate'],'qualification':QUALIFICATION}
         try:
             if not guest_ready():raise RuntimeError('GUEST_SYSTEM_UNAVAILABLE')
             if not installed:raise RuntimeError('APK build/install unavailable')
@@ -124,7 +130,10 @@ def run_native(rig,cg,quota,mode,bridge):
             row['input_path']='direct' if 'INPUT_PATH '+token+' direct' in log else ('array' if 'INPUT_PATH '+token+' array' in log else None)
             row['natural_consumer_release_ms']=wait_clear(rig)
             row['after']=sl.consumers(rig);row['pss_after_kib']=pss(pkg)
-            row['pass']=row.get('reason')=='played' and 0<=row.get('startup_ms',-1)<=8000 and row.get('fps',0)>=11.25 and row.get('release_ms',99999)<=3000 and row.get('released') and max_clients==1 and row['after']==0 and row['natural_consumer_release_ms'] is not None and row['natural_consumer_release_ms']<=3000 and (mode!='ffmpeg_direct' or row['input_path']=='direct')
+            formats=re.findall(r'OUTPUT_FORMAT '+re.escape(token)+r' (\d+)x(\d+)',log)
+            row['output_dimensions']=[list(map(int,p)) for p in formats]
+            row['resolution_verified']=bool(formats) and list(map(int,formats[-1]))==[row['width'],row['height']]
+            row['pass']=row.get('reason')=='played' and 0<=row.get('startup_ms',-1)<=8000 and row.get('fps',0)>=(0.9*row['target_fps'] if RESOLUTION else 11.25) and (not RESOLUTION or row['resolution_verified']) and row.get('release_ms',99999)<=3000 and row.get('released') and max_clients==1 and row['after']==0 and row['natural_consumer_release_ms'] is not None and row['natural_consumer_release_ms']<=3000 and (mode!='ffmpeg_direct' or row['input_path']=='direct')
             # A force stop is a recovery action, never counted as a natural release pass.
             if not row.get('released') or row['after']:
                 row['forced_recovery']=True
@@ -151,6 +160,23 @@ def aggregate(rows):
             warm=[r['pss_after_kib'] for r in rr if isinstance(r.get('pss_after_kib'),(int,float))]
             decoders=sorted({r['codec'] for r in rr if r.get('codec')})
             groups[f'{quota}-{mode}']={'planned':planned,'attempted':sum(r.get('reason') not in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'blocked':sum(r.get('reason') in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'not_recorded':planned-len(rr),'passed':len(ok),'qualified':len(ok)==planned,'decoder_names':decoders,'direct_path_count':sum(r.get('input_path')=='direct' for r in rr),'warm_pss_delta_kib':warm[-1]-warm[0] if len(warm)>1 else None,'forced_recovery_count':sum(bool(r.get('forced_recovery')) for r in rr),'median_startup_ms_success_only':med('startup_ms'),'median_fps_success_only':med('fps'),'median_release_ms_success_only':med('release_ms'),'median_cpu_pct_one_core':med('cpu_pct_one_core'),'median_app_pss_peak_sample_kib':med('app_pss_peak_sample_kib'),'median_mediaserver_pss_peak_sample_kib':med('mediaserver_pss_peak_sample_kib'),'warm_memory_samples_kib':[r.get('pss_after_kib') for r in rr],'physical_panel':'NOT_TESTED'}
+    if RESOLUTION:
+        for key,meta in sl.META.items():
+            rr=[r for r in rows if r.get('key')==key]
+            ok=[r for r in rr if r.get('pass')]
+            def metric(k,passed_only=False):
+                v=[r[k] for r in (ok if passed_only else rr) if isinstance(r.get(k),(float,int))]
+                return statistics.median(v) if v else None
+            groups[f"{int(os.environ['NATIVE_QUOTA'])}-{meta['width']}x{meta['height']}-{meta['fps']}fps"]={
+                **meta,'planned':NATIVE_CYCLES//len(sl.PROFILES),'recorded':len(rr),'passed':len(ok),
+                'qualified':len(ok)==NATIVE_CYCLES//len(sl.PROFILES),
+                'resolution_verified_count':sum(bool(r.get('resolution_verified')) for r in rr),
+                'median_observed_fps':metric('fps'),'median_startup_ms':metric('startup_ms',True),
+                'median_release_ms':metric('release_ms',True),'median_cpu_pct_one_core':metric('cpu_pct_one_core'),
+                'median_app_pss_peak_sample_kib':metric('app_pss_peak_sample_kib'),
+                'median_mediaserver_pss_peak_sample_kib':metric('mediaserver_pss_peak_sample_kib'),
+                'forced_recovery_count':sum(bool(r.get('forced_recovery')) for r in rr),
+                'physical_panel':'NOT_TESTED'}
     return groups
 def main():
     cg=Path(os.environ['PHILIPS_CGROUP']);rig=sl.SignalRig();cache=lab=bridge=None;rows=[]

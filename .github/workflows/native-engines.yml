@@ -6,10 +6,10 @@ on:
   workflow_dispatch:
     inputs:
       qualification:
-        description: 'Focused 100 cycles per quota or full comparison'
+        description: 'Resolution sweep (50 per quota), focused endurance, or full comparison'
         type: choice
-        options: [focus, full]
-        default: focus
+        options: [resolution, focus, full]
+        default: resolution
 permissions:
   contents: read
 concurrency:
@@ -33,7 +33,7 @@ jobs:
           SIGNAL_SWEEP: '1'
           NATIVE_ENGINES: '1'
           NATIVE_QUOTA: ${{ matrix.quota }}
-          NATIVE_QUALIFICATION: ${{ inputs.qualification || 'focus' }}
+          NATIVE_QUALIFICATION: ${{ inputs.qualification || 'resolution' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

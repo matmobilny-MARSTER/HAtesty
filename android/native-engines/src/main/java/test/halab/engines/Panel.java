@@ -89,6 +89,13 @@ public class Panel extends Activity {
                     else codec.queueInputBuffer(index,0,len,Math.max(0,pts),0);
                 }
                 int out=codec.dequeueOutputBuffer(info,10000);
+                if(out==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){
+                    MediaFormat output=codec.getOutputFormat();
+                    int w=output.getInteger(MediaFormat.KEY_WIDTH),h=output.getInteger(MediaFormat.KEY_HEIGHT);
+                    if(output.containsKey("crop-left")&&output.containsKey("crop-right"))w=output.getInteger("crop-right")-output.getInteger("crop-left")+1;
+                    if(output.containsKey("crop-top")&&output.containsKey("crop-bottom"))h=output.getInteger("crop-bottom")-output.getInteger("crop-top")+1;
+                    Log.i("HALABENG","OUTPUT_FORMAT "+token+" "+w+"x"+h);
+                }
                 if(out>=0){codec.releaseOutputBuffer(out,info.size>0);if((info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0)break;}
                 if(eos&&out<0&&(!direct||SystemClock.elapsedRealtime()-eosAt>500))break;
             }
