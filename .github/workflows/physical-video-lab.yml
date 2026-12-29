@@ -1,0 +1,73 @@
+name: MAT physical Philips video lab (build only)
+on:
+  push:
+    branches: ['lab/physical-philips-video']
+    paths: ['video-lab/**', '.github/workflows/physical-video-lab.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: physical-video-lab-build
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [platform, vlc, ffmpeg]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+          cache-disabled: true
+      - run: sdkmanager 'platforms;android-34' 'build-tools;34.0.0'
+      - if: matrix.engine == 'ffmpeg'
+        run: |
+          sdkmanager 'ndk;25.2.9519653'
+          bash video-lab/native/build.sh
+      - run: |
+          cd video-lab
+          python3 -m py_compile generator.py
+          task="$(echo "${{ matrix.engine }}" | sed 's/^./\U&/')"
+          gradle --no-daemon ":app:assemble${task}Debug"
+          mkdir -p build-evidence
+          apk="app/build/outputs/apk/${{ matrix.engine }}/debug/app-${{ matrix.engine }}-debug.apk"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" | tee build-evidence/badging.txt
+          grep -q "sdkVersion:'19'" build-evidence/badging.txt
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --min-sdk-version 19 --verbose "$apk" | tee build-evidence/signature.txt
+          unzip -l "$apk" | tee build-evidence/zip-list.txt
+          if [[ "${{ matrix.engine }}" != platform ]]; then
+            grep -q 'lib/armeabi-v7a/' build-evidence/zip-list.txt
+            ! grep -Eq 'lib/(arm64-v8a|x86|x86_64)/' build-evidence/zip-list.txt
+          fi
+          sha256sum "$apk" > build-evidence/sha256.txt
+          echo BUILD_ONLY_NO_PHYSICAL_MEASUREMENTS > build-evidence/scope.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mat-video-${{ matrix.engine }}-BUILD-ONLY
+          path: |
+            video-lab/app/build/outputs/apk/${{ matrix.engine }}/debug/*.apk
+            video-lab/build-evidence/
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: matrix.engine == 'ffmpeg' && always()
+        with:
+          name: ffmpeg-source-and-config
+          path: |
+            video-lab/.native/ffmpeg-6.1.2.tar.xz
+            video-lab/.native/config.log
+            video-lab/.native/elf.txt
+            video-lab/native/
+          include-hidden-files: true
+          retention-days: 3
