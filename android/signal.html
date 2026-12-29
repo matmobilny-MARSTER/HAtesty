@@ -1,0 +1,98 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Philips live qualification</title>
+<style>body{margin:0;background:#101820;color:#fff;font:20px sans-serif}#start{position:absolute;top:0;left:0;width:240px;height:64px}#grid{padding-top:72px}img{width:19%;height:auto}#live{height:100vh;width:100vw}lab-rtc{display:block;width:100%;height:100%}#state{position:fixed;top:0;right:0;background:#101820;padding:8px;z-index:10}</style>
+<button id="start" disabled>Start profile sweep</button><span id="state">Starting</span><div id="grid"></div><div id="live"></div>
+<script type="module">
+import {VideoRTC} from '/video-rtc.js';
+customElements.define('lab-rtc',VideoRTC);
+const profile=new URLSearchParams(location.search).get('profile'),state=document.querySelector('#state'),grid=document.querySelector('#grid'),live=document.querySelector('#live'),btn=document.querySelector('#start');
+const cfg=await fetch('/config').then(r=>r.json());
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+async function report(type,data={}) {
+  const r=await fetch('/report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({profile,type,...data})});
+  if(!r.ok)throw Error('report HTTP '+r.status);
+}
+const status=()=>fetch('/consumers',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error('consumer API '+r.status);return r.json()});
+async function waitFor(fn,timeout=10000){const t=performance.now();while(performance.now()-t<timeout){const v=await fn();if(v)return v;await pause(150)}return null}
+let active=false,started=false,timer,rounds=0;
+for(const k of cfg.keys){const img=document.createElement('img');img.alt=k;img.dataset.key=k;grid.append(img)}
+async function refresh(){
+  if(active)return;
+  const imgs=[...grid.querySelectorAll('img')];
+  let all=await Promise.all(imgs.map((img,i)=>new Promise(resolve=>setTimeout(()=>{
+    if(active){resolve(false);return}
+    const timeout=setTimeout(()=>resolve(false),5000);
+    img.onload=()=>{clearTimeout(timeout);resolve(true)};
+    img.onerror=()=>{clearTimeout(timeout);resolve(false)};
+    img.src='/jpeg/'+img.dataset.key+'?t='+Date.now();
+  },i*1500))));
+  if(all.every(Boolean)){rounds++; if(rounds===2){btn.disabled=false;state.textContent='Ready';await report('ready',{jpegRounds:rounds});}}
+}
+refresh();timer=setInterval(refresh,15000);
+const quality=v=>v.getVideoPlaybackQuality();
+async function closePlayer(player){
+  if(!player)return;
+  clearTimeout(player.reconnectTID);clearTimeout(player.disconnectTID);player.reconnectTID=0;player.disconnectTID=0;
+  try{player.video?.pause();player.ondisconnect();if(player.video){player.video.removeAttribute('src');player.video.srcObject=null;player.video.load();}}finally{player.remove()}
+}
+async function cycle(i){
+  const {mode,key,fps:target,rep}=cfg.schedule[i-1];
+  const row={cycle:i,mode,key,target,rep,pass:false},t=performance.now();let p=null,v=null;
+  active=true;grid.hidden=true;live.hidden=false;state.textContent=profile+' '+i+'/'+cfg.cycles+' '+mode;
+  await report('phase',{phase:'opening',cycle:i,mode,key});
+  try{
+    const before=await status();row.before=before.total;if(before.total!==0)throw Error('consumer remained before open');
+    p=document.createElement('lab-rtc');p.mode=mode;p.media='video';p.visibilityCheck=false;p.visibilityThreshold=0;p.pcConfig={...p.pcConfig,iceServers:[]};p.DISCONNECT_TIMEOUT=0;
+    live.append(p);v=p.video;v.muted=true;
+    p.src='ws://10.0.2.2:'+cfg.api+'/api/ws?src='+encodeURIComponent(key);
+    const first=await waitFor(()=>v.videoWidth>0&&quality(v).totalVideoFrames>0,8000);
+    row.startup_ms=Math.round(performance.now()-t);if(!first)throw Error('no decoded frame');
+    await report('phase',{phase:'playing',cycle:i,mode,key});
+    const a=quality(v),s=performance.now();
+    await pause(4000);
+    const b=quality(v),elapsed=(performance.now()-s)/1000;
+    row.frames=b.totalVideoFrames-a.totalVideoFrames;row.dropped=b.droppedVideoFrames-a.droppedVideoFrames;row.fps=(row.frames-row.dropped)/elapsed;
+    row.width=v.videoWidth;row.height=v.videoHeight;
+    if(mode==='mse')row.codec=p.mseCodecs||'';
+    else if(p.pc){
+      const stats=await p.pc.getStats();
+      const inbound=[...stats.values()].find(x=>x.type==='inbound-rtp'&&(x.kind==='video'||x.mediaType==='video'));
+      row.codec=inbound?(stats.get(inbound.codecId)?.mimeType||''):'';
+      row.rtcDecoded=inbound?.framesDecoded??null;
+      const pair=[...stats.values()].find(x=>x.type==='candidate-pair'&&x.state==='succeeded'&&(x.nominated||x.selected));
+      if(pair)row.transport=stats.get(pair.remoteCandidateId)?.protocol||'';
+    }
+    const during=await status();row.during=during.total;row.selectedDuring=during.counts[key];
+    if(row.fps<Math.max(0.75*target, target>=10?8:3.75)||row.during!==1||row.selectedDuring!==1||!/h264|avc1/i.test(row.codec))throw Error('FPS, codec or consumer qualification');
+    row.playbackPass=true;
+  }catch(e){row.error=String(e);if(p?.pc){try{row.ice=p.pc.iceConnectionState;row.connection=p.pc.connectionState;row.signaling=p.pc.signalingState;const s=await p.pc.getStats();row.rtcStats=[...s.values()].filter(x=>['inbound-rtp','candidate-pair','remote-candidate','codec'].includes(x.type)).map(x=>({type:x.type,id:x.id,state:x.state,protocol:x.protocol,bytesReceived:x.bytesReceived,framesDecoded:x.framesDecoded,packetsReceived:x.packetsReceived,mimeType:x.mimeType,nominated:x.nominated})).slice(0,20)}catch(e){row.rtcStatsError=String(e)}}}
+  finally{
+    await report('phase',{phase:'closing',cycle:i,mode,key});
+    const end=performance.now();
+    try{
+      await closePlayer(p);
+      const clean=await waitFor(async()=>{const x=await status();return x.total===0?x:null},5000);
+      row.release_ms=Math.round(performance.now()-end);row.after=(await status()).total;
+      row.dom=live.querySelectorAll('video,lab-rtc').length;row.releasePass=!!clean&&row.after===0&&row.dom===0&&row.release_ms<=3000;
+    }catch(e){row.releaseError=String(e);row.releasePass=false}
+    active=false;grid.hidden=false;live.hidden=true;
+    row.pass=!!row.playbackPass&&!!row.releasePass;
+    await report('cycle',row);
+    await report('phase',{phase:'grid',cycle:i,mode,key});
+  }
+}
+btn.onclick=async()=>{
+ if(started)return;started=true;btn.hidden=true;let done=0;
+ try{
+   for(let i=1;i<=cfg.cycles;i++){
+     await cycle(i);done=i;
+     // Permit periodic JPEG refresh and sample a quiescent grid every 10 cycles.
+     if(i%10===0||i===cfg.cycles){await report('phase',{phase:'checkpoint',cycle:i});await refresh();await waitFor(async()=>{const r=await fetch('/checkpoint').then(x=>x.json());return r.sampled.includes(i)},15000);await pause(1000);}
+     else await pause(250);
+   }
+   await report('finished',{completed:done});
+   state.textContent='Completed '+done;
+ }catch(e){await report('fatal',{error:String(e),completed:done});state.textContent='Failed'}
+};
+</script>

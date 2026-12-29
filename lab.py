@@ -16,9 +16,10 @@ def run(args,timeout=120):
 def port():
     with socket.socket() as s:
         s.bind(('127.0.0.1',0)); return s.getsockname()[1]
-def fixture(name,w,h,fps,codec,rate):
+def fixture(name,w,h,fps,codec,rate,profile=None):
     path=WORK/(name+'.mp4')
     args=[FF,'-hide_banner','-loglevel','error','-y','-f','lavfi','-i',f'testsrc2=size={w}x{h}:rate={fps}','-t','4','-an','-threads','2','-c:v',codec,'-preset','ultrafast','-pix_fmt','yuv420p','-b:v',rate,'-g',str(fps),'-bf','0']
+    if profile and codec=='libx264': args+=['-profile:v',profile,'-minrate',rate,'-maxrate',rate,'-bufsize',rate,'-x264-params',f'nal-hrd=cbr:force-cfr=1:scenecut=0:keyint={fps}:min-keyint={fps}']
     if codec=='libx265': args+=['-x265-params','pools=1:frame-threads=1:log-level=error']
     args+=[str(path)]
     run(args)
@@ -28,7 +29,8 @@ def server(name,streams,emulator=False):
     config={'api':{'listen':f'127.0.0.1:{api}'},'rtsp':{'listen':f'127.0.0.1:{rtsp}'},'webrtc':{'listen':f'127.0.0.1:{rtc}','candidates':[f'127.0.0.1:{rtc}']},'streams':streams}
     if emulator:
         config['api']['origin']='*'
-        config['webrtc'].update(candidates=[f'10.0.2.2:{rtc}'],ice_servers=[],filters={'loopback':True})
+        config['webrtc'].update(candidates=[f'10.0.2.2:{rtc}'],ice_servers=[],filters={'networks':['udp4','tcp4']})
+    if emulator: config['log']={'webrtc':'trace'}
     conf=WORK/(name+'.json'); conf.write_text(json.dumps(config))
     log=open(OUT/(name+'.log'),'w')
     p=sp.Popen([GO,'-config',str(conf)],stdout=log,stderr=sp.STDOUT,start_new_session=True)

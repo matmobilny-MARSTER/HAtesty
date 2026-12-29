@@ -34,6 +34,8 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/philips.sh
+        env:
+          SIGNAL_SWEEP: ${{ contains(github.event.head_commit.message, '[signal-sweep]') && '1' || '0' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

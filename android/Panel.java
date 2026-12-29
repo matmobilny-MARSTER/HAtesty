@@ -8,8 +8,44 @@ import android.os.Handler;
 import android.os.SystemClock;
 import android.widget.VideoView;
 import android.media.MediaPlayer;
+import android.graphics.SurfaceTexture;
+import android.view.TextureView;
+import android.view.Surface;
 public class Panel extends Activity {
     private WebView web;
+    private MediaPlayer rtsp; private Surface rtspSurface;
+    private long rtspStart, firstFrame, windowStart; private int frames, windowFrames;
+    private boolean ended;
+    private void finishRtsp(String reason){
+        if(ended)return;ended=true;long t=SystemClock.elapsedRealtime();
+        double fps=windowStart>0?(frames-windowFrames)*1000.0/Math.max(1,t-windowStart):0;
+        if(rtsp!=null){try{rtsp.stop();}catch(Exception ignored){} rtsp.release();rtsp=null;}
+        if(rtspSurface!=null){rtspSurface.release();rtspSurface=null;}
+        Log.i("HALAB","LAB_RTSP_RESULT "+reason+" startup_ms="+(firstFrame==0?-1:firstFrame-rtspStart)+" fps="+fps+" frames="+frames+" release_ms="+(SystemClock.elapsedRealtime()-t));
+        finish();
+    }
+    private void startRtsp(final String url){
+        rtspStart=SystemClock.elapsedRealtime();
+        TextureView tv=new TextureView(this);
+        tv.setSurfaceTextureListener(new TextureView.SurfaceTextureListener(){
+            public void onSurfaceTextureAvailable(SurfaceTexture tex,int w,int h){
+                try{
+                    rtspSurface=new Surface(tex);rtsp=new MediaPlayer();rtsp.setSurface(rtspSurface);
+                    rtsp.setOnErrorListener((mp,what,extra)->{finishRtsp("error_"+what+"_"+extra);return true;});
+                    rtsp.setOnPreparedListener(mp->mp.start());rtsp.setDataSource(url);rtsp.prepareAsync();
+                }catch(Exception e){finishRtsp("exception");}
+            }
+            public void onSurfaceTextureSizeChanged(SurfaceTexture t,int w,int h){}
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture t){return true;}
+            public void onSurfaceTextureUpdated(SurfaceTexture t){
+                if(ended||rtsp==null)return;
+                frames++;
+                if(firstFrame==0){firstFrame=SystemClock.elapsedRealtime();handler.postDelayed(()->{windowFrames=frames;windowStart=SystemClock.elapsedRealtime();handler.postDelayed(()->finishRtsp("played"),4000);},1000);}
+            }
+        });
+        setContentView(tv);handler.postDelayed(()->{if(firstFrame==0)finishRtsp("timeout");},10000);
+    }
+
     private VideoView nativeVideo;
     private final Handler handler=new Handler();
     private boolean nativeStarted=false;
@@ -44,6 +80,8 @@ public class Panel extends Activity {
     }
     @Override public void onCreate(Bundle b) {
         super.onCreate(b);
+        String url=getIntent().getStringExtra("native_rtsp");
+        if(url!=null&&url.startsWith("rtsp://10.0.2.2:")){startRtsp(url);return;}
         web=new WebView(this);
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setMediaPlaybackRequiresUserGesture(false);
@@ -56,5 +94,5 @@ public class Panel extends Activity {
         web.loadUrl("http://10.0.2.2:8765/");
         handler.postDelayed(()->runNative(),30000);
     }
-    @Override protected void onDestroy(){ handler.removeCallbacksAndMessages(null);if(nativeVideo!=null)nativeVideo.stopPlayback();if(web!=null){web.stopLoading();web.destroy();} super.onDestroy(); }
+    @Override protected void onDestroy(){ handler.removeCallbacksAndMessages(null);if(rtsp!=null){rtsp.release();rtsp=null;}if(rtspSurface!=null){rtspSurface.release();rtspSurface=null;}if(nativeVideo!=null)nativeVideo.stopPlayback();if(web!=null){web.stopLoading();web.destroy();} super.onDestroy(); }
 }

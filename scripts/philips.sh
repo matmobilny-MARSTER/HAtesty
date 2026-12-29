@@ -81,6 +81,7 @@ test -n "$CG"
 CG="/sys/fs/cgroup$CG"
 test -f "$CG/cpu.max"
 status=0
+if [[ "${SIGNAL_SWEEP:-0}" != 1 ]]; then
 for quota in 200 100; do
   out="results/cpu-${quota}pct"
   mkdir -p "$out"
@@ -153,6 +154,8 @@ for quota in 200 100; do
   done
   adb shell am force-stop test.halab.gecko
 done
+fi
+if [[ "$gecko_build" != 0 ]]; then exit 1; fi
 # Real media source, pinned same versions as Chrome lab. Never expose ports beyond runner loopback.
 mkdir -p .lab-tools
 ln -sf "$(command -v ffmpeg)" .lab-tools/ffmpeg
@@ -163,5 +166,9 @@ curl -fsSL --retry 2 --max-time 120 https://github.com/bluenviron/mediamtx/relea
 tar -xzf .lab-tools/mediamtx.tar.gz -C .lab-tools mediamtx
 sha256sum .lab-tools/go2rtc .lab-tools/mediamtx | tee results/live-tools-sha256.txt
 export PHILIPS_CGROUP="$CG" PHILIPS_UNIT="$UNIT"
-python3 gecko_live_lab.py || status=1
+if [[ "${SIGNAL_SWEEP:-0}" == 1 ]]; then
+  python3 signal_lab.py || status=1
+else
+  python3 gecko_live_lab.py || status=1
+fi
 exit "$status"
