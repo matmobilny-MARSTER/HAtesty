@@ -26,7 +26,7 @@ public final class Panel extends Activity {
    if("gecko".equals(mode)){try{gecko=Class.forName("test.halab.dashboard.GeckoBrowser").newInstance();gecko.getClass().getMethod("start",Activity.class,String.class).invoke(gecko,this,url);}catch(Exception e){android.util.Log.e("MATDASH","Gecko failed",e);finish();}return;}
    if("webview".equals(mode)||"lite".equals(mode)){web=new WebView(this);web.getSettings().setJavaScriptEnabled(true);web.getSettings().setDomStorageEnabled(true);web.setWebViewClient(new WebViewClient());setContentView(web);web.loadUrl(url);return;}
    for(int i=0;i<12;i++)labels[i]="Loading";
-   if("canvas".equals(mode)){canvas=new Dashboard();setContentView(canvas);}else {root=new FrameLayout(this);root.setBackgroundColor(BG);setContentView(root);root.post(new Runnable(){public void run(){buildViews();}});}
+   if("canvas".equals(mode)){canvas=new Dashboard();setContentView(canvas);}else if("hybrid".equals(mode)){root=new HybridLayout();setContentView(root);}else {root=new FrameLayout(this);root.setBackgroundColor(BG);setContentView(root);root.post(new Runnable(){public void run(){buildViews();}});}
    h.post(poll);
  }
  int px(float x){return Math.round(x*root.getWidth()/1280f);} int py(float y){return Math.round(y*root.getHeight()/800f);}
@@ -55,17 +55,48 @@ public final class Panel extends Activity {
  }
  void mark(final String type,final int id){if(stopped)return;io.execute(new Runnable(){public void run(){try{get("/mark"+query+"&type="+type+"&seq="+id);}catch(Exception ignored){}}});}
  void action(){if(stopped)return;io.execute(new Runnable(){public void run(){try{final JSONObject d=json("/api/toggle"+query);h.post(new Runnable(){public void run(){if(!stopped)apply(d);}});}catch(Exception e){android.util.Log.w("MATDASH","toggle error",e);}}});}
+ // One window, one state model, one polling scheduler. The Canvas owns all
+ // passive tiles/JPEGs; a real Android Button owns the interactive tile.
+ final class HybridLayout extends FrameLayout {
+   final Button light;
+   HybridLayout(){super(Panel.this);
+     canvas=new Dashboard();
+     addView(canvas,new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT,LayoutParams.MATCH_PARENT));
+     light=new Button(Panel.this);light.setAllCaps(false);light.setGravity(Gravity.CENTER);
+     light.setPadding(0,0,0,0);light.setMinWidth(0);light.setMinHeight(0);
+     light.setTextColor(WHITE);light.setTextSize(18);light.setText(labels[0]);
+     android.graphics.drawable.StateListDrawable bg=new android.graphics.drawable.StateListDrawable();
+     bg.addState(new int[]{android.R.attr.state_pressed},new android.graphics.drawable.ColorDrawable(0xff355c80));
+     bg.addState(new int[]{},new android.graphics.drawable.ColorDrawable(BLUE));light.setBackground(bg);
+     light.setOnClickListener(new View.OnClickListener(){public void onClick(View v){
+       android.util.Log.i("MATDASH","HYBRID_CLICK "+query);action();
+     }});
+     tile[0]=light;addView(light,new FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT));
+   }
+   @Override protected void onMeasure(int ws,int hs){
+     super.onMeasure(ws,hs);
+     int w=getMeasuredWidth(),height=getMeasuredHeight();
+     canvas.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(height,View.MeasureSpec.EXACTLY));
+     light.measure(View.MeasureSpec.makeMeasureSpec(Math.round(296*w/1280f),View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(Math.round(84*height/800f),View.MeasureSpec.EXACTLY));
+   }
+   @Override protected void onLayout(boolean changed,int l,int t,int r,int b){
+     int w=r-l,height=b-t;canvas.layout(0,0,w,height);
+     int x=Math.round(16*w/1280f),y=Math.round(80*height/800f);
+     light.layout(x,y,x+light.getMeasuredWidth(),y+light.getMeasuredHeight());
+   }
+ }
  final class Dashboard extends View {final Paint p=new Paint(3);Dashboard(){super(Panel.this);}
    void box(Canvas c,String s,float x,float y,float w,float ht){p.setColor(BLUE);c.drawRect(x,y,x+w,y+ht,p);p.setColor(WHITE);p.setTextSize(24);p.setTextAlign(Paint.Align.CENTER);c.drawText(s,x+w/2,y+ht/2+8,p);}
    @Override protected void onDraw(Canvas c){super.onDraw(c);c.save();c.scale(getWidth()/1280f,getHeight()/800f);c.drawColor(BG);box(c,"MAT Dashboard LAB",16,12,1248,48);
-   for(int i=0;i<12;i++)box(c,labels[i],16+(i%4)*312,80+(i/4)*100,296,84);
+   for(int i=0;i<12;i++){if("hybrid".equals(mode)&&i==0)continue;box(c,labels[i],16+(i%4)*312,80+(i/4)*100,296,84);}
    for(int i=0;i<5;i++){float x=16+i*250;box(c,"Camera "+(i+1),x,400,240,240);if(images[i]!=null)c.drawBitmap(images[i],null,new RectF(x,400,x+240,640),p);}
    box(c,"Five cameras • JPEG every 15 s",16,668,1248,60);c.restore();
-   if(pendingJpeg>=0){final int id=pendingJpeg;pendingJpeg=-1;post(new Runnable(){public void run(){mark("jpeg_drawn",id);}});}
-   if(pending>=0){final int id=pending;pending=-1;post(new Runnable(){public void run(){mark("render",id);}});}
+   if(pendingJpeg>=0){final int id=pendingJpeg;pendingJpeg=-1;if("hybrid".equals(mode))android.util.Log.i("MATDASH","HYBRID_JPEG "+query+" seq="+id);post(new Runnable(){public void run(){mark("jpeg_drawn",id);}});}
+   if(pending>=0){final int id=pending;pending=-1;if("hybrid".equals(mode))android.util.Log.i("MATDASH","HYBRID_DRAW "+query+" seq="+id);post(new Runnable(){public void run(){mark("render",id);}});}
    }
-   @Override public boolean onTouchEvent(android.view.MotionEvent e){if(e.getAction()==MotionEvent.ACTION_UP){float x=e.getX()*1280/getWidth(),y=e.getY()*800/getHeight();if(x>=16&&x<=312&&y>=80&&y<=164)action();}return true;}
+   @Override public boolean onTouchEvent(android.view.MotionEvent e){if("hybrid".equals(mode))return false;if(e.getAction()==MotionEvent.ACTION_UP){float x=e.getX()*1280/getWidth(),y=e.getY()*800/getHeight();if(x>=16&&x<=312&&y>=80&&y<=164)action();}return true;}
  }
  @Override public boolean dispatchTouchEvent(MotionEvent e){if(e.getAction()==MotionEvent.ACTION_UP)android.util.Log.i("MATDASH","touch_up x="+e.getX()+" y="+e.getY());return super.dispatchTouchEvent(e);}
  @Override protected void onDestroy(){stopped=true;h.removeCallbacksAndMessages(null);if(web!=null){web.stopLoading();web.destroy();}if(gecko!=null)try{gecko.getClass().getMethod("stop").invoke(gecko);}catch(Exception ignored){}io.shutdownNow();super.onDestroy();}
 }
+

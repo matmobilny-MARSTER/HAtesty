@@ -3,7 +3,7 @@
 import argparse,json,re,subprocess,time,uuid,statistics,os
 from pathlib import Path
 from urllib.request import urlopen
-MODES=("gecko","webview","lite","views","canvas")
+MODES=("gecko","webview","lite","views","canvas","hybrid")
 PKG="test.halab.dashboard."
 def median(v):return statistics.median(v) if v else None
 def pss(s):
@@ -119,7 +119,17 @@ def main():
             end=time.monotonic();after=hostcpu();rr=report(run);events=rr["events"]
             (d/"events.json").write_text(json.dumps(events,indent=2));(d/"samples.json").write_text(json.dumps(samples,indent=2));(d/"taps.json").write_text(json.dumps(tapresults,indent=2))
             adb("shell","screencap","-p","/data/local/tmp/matdash.png",check=False);adb("pull","/data/local/tmp/matdash.png",d/"screen.png",check=False)
-            if a.kind=="X86_API19_PROXY":(d/"touch-log.txt").write_text(adb("logcat","-d","-s","MATDASH:I",check=False))
+            hybrid_ok=True
+            if a.kind=="X86_API19_PROXY" or mode=="hybrid":
+                touchlog=adb("logcat","-d","-s","MATDASH:I",check=False);(d/"touch-log.txt").write_text(touchlog)
+                if mode=="hybrid":
+                    token="?run="+run
+                    native_clicks=sum(("HYBRID_CLICK "+token) in line for line in touchlog.splitlines())
+                    draw_seqs={int(x) for x in re.findall(r"HYBRID_DRAW "+re.escape(token)+r" seq=(\d+)",touchlog)}
+                    jpeg_draws=sum(("HYBRID_JPEG "+token) in line for line in touchlog.splitlines())
+                    expected_seqs={x["seq"] for x in tapresults if x["tap_dispatch_to_render_ms"] is not None}
+                    hybrid_ok=native_clicks==a.taps and expected_seqs.issubset(draw_seqs) and jpeg_draws>=3
+                    result.update(hybrid_native_clicks=native_clicks,hybrid_canvas_draw_seqs=sorted(draw_seqs),hybrid_canvas_jpeg_draws=jpeg_draws,hybrid_path_verified=hybrid_ok)
             rts=[x["tap_dispatch_to_render_ms"] for x in tapresults if x["tap_dispatch_to_render_ms"] is not None]
             mem=[x["aggregate_pss_kib"] for x in samples if x["aggregate_pss_kib"] is not None];cpu=[x["aggregate_cpu_pct_total"] for x in samples if x["aggregate_cpu_pct_total"] is not None]
             jpeg=[x for x in events if x["kind"]=="jpeg"];rounds=[x for x in events if x["kind"]=="jpeg_drawn"]
@@ -128,7 +138,7 @@ def main():
             cadence={str(i):[y["t"]-x["t"] for x,y in zip([e for e in jpeg if e["camera"]==i],[e for e in jpeg if e["camera"]==i][1:])] for i in range(5)}
             jpeg_ok=len(rounds)>=3 and all(len(v)>=2 and all(12<=x<=19 for x in v) for v in cadence.values())
             result.update(taps_pass=len(rts),taps_requested=a.taps,median_tap_proxy_ms=median(rts),max_tap_proxy_ms=max(rts) if rts else None,median_pss_kib=median(mem),peak_pss_kib=max(mem) if mem else None,pss_last_minus_first_kib=mem[-1]-mem[0] if len(mem)>1 else None,median_cpu_pct_guest_total=median(cpu),host_emulator_cpu_pct_one_core=100*(after-before)/1e6/(end-begin) if after is not None and before is not None else None,jpeg_ready_rounds=len(rounds),jpeg_requests=len(jpeg),jpeg_cadence_s=cadence,jpeg_draw_intervals_s=intervals,measurement_s=end-measured,pass_=False)
-            result["pass"]=len(rts)==a.taps and jpeg_ok and len(mem)>=2 and len(cpu)>=1
+            result["pass"]=len(rts)==a.taps and jpeg_ok and len(mem)>=2 and len(cpu)>=1 and hybrid_ok
             result.pop("pass_",None)
         except Exception as e:result["error"]=str(e)
         finally:
@@ -137,5 +147,6 @@ def main():
     (out/"summary.json").write_text(json.dumps({"device":props,"screen":[w,hh],"kind":a.kind,"results":summaries},indent=2))
     return 0 if all(x["pass"] for x in summaries) else 1
 if __name__=="__main__":raise SystemExit(main())
+
 
 

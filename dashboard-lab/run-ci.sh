@@ -54,9 +54,10 @@ for quota in 200 100; do
   sudo systemctl set-property --runtime "$UNIT" CPUQuota="$quota%"
   read -r q period < "$CG/cpu.max"
   test "$q" != max && test "$((q*100/period))" = "$quota"
-  order=(gecko webview lite views canvas)
-  if [[ "$quota" == 100 ]]; then order=(canvas views lite webview gecko); fi
+  order=(gecko webview lite views canvas hybrid)
+  if [[ "$quota" == 100 ]]; then order=(hybrid canvas views lite webview gecko); fi
   python3 measure.py --kind X86_API19_PROXY --serial emulator-5554 --base http://10.0.2.2:8767 --apks results/apks --out "results/quota-$quota" --quota "$quota" --cgroup "$CG" --modes "${order[@]}" || status=1
 done
 exit "$status"
+
 

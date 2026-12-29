@@ -13,7 +13,7 @@ printf '%s  %s\n' "$(cat .build/gradle.sha256)" .build/gradle.zip | sha256sum -c
 unzip -qo .build/gradle.zip -d .build
 .build/gradle-7.4/bin/gradle --no-daemon assembleDebug >results/gradle.log 2>&1 || { tail -120 results/gradle.log; exit 1; }
 BT="$ANDROID_HOME/build-tools/33.0.1"
-for m in gecko webview lite views canvas; do
+for m in gecko webview lite views canvas hybrid; do
   apk="app/build/outputs/apk/$m/debug/app-$m-debug.apk"
   cp "$apk" "results/apks/dashboard-$m.apk"
   "$BT/aapt" dump badging "$apk" >"results/$m-badging.txt"
@@ -28,3 +28,4 @@ for m in gecko webview lite views canvas; do
   fi
 done
 sha256sum results/apks/*.apk | tee results/apk-sha256.txt
+
