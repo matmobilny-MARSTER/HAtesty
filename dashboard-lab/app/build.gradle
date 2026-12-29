@@ -1,0 +1,26 @@
+
+plugins { id 'com.android.application' version '7.3.0' }
+android {
+ namespace 'test.halab.dashboard'
+ compileSdk 33
+ defaultConfig {
+   applicationId 'test.halab.dashboard'
+   minSdk 19
+   targetSdk 28
+   versionCode 1
+   versionName '1.0-lab'
+ }
+ flavorDimensions 'renderer'
+ productFlavors {
+   gecko { dimension 'renderer'; applicationIdSuffix '.gecko'; ndk { abiFilters 'armeabi-v7a', 'x86' } }
+   webview { dimension 'renderer'; applicationIdSuffix '.webview' }
+   lite { dimension 'renderer'; applicationIdSuffix '.lite' }
+   views { dimension 'renderer'; applicationIdSuffix '.views' }
+   canvas { dimension 'renderer'; applicationIdSuffix '.canvas' }
+ }
+ compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+}
+dependencies {
+ geckoImplementation('org.mozilla.geckoview:geckoview:118.0.20231009140911') { exclude module: 'snakeyaml' }
+ geckoImplementation 'org.yaml:snakeyaml:1.26:android'
+}

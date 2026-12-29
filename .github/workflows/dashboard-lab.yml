@@ -1,0 +1,40 @@
+
+name: MAT Dashboard Lab (API19)
+on:
+  push:
+    branches: ['lab/dashboard-renderers-api19']
+    paths: ['dashboard-lab/**', '.github/workflows/dashboard-lab.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mat-dashboard-api19
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.event.repository.private == false && github.ref == 'refs/heads/lab/dashboard-renderers-api19'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash dashboard-lab/build.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mat-dashboard-apks-BUILD-ONLY
+          path: |
+            dashboard-lab/results/apks
+            dashboard-lab/results/*-badging.txt
+            dashboard-lab/results/apk-sha256.txt
+          retention-days: 7
+      - run: bash dashboard-lab/run-ci.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mat-dashboard-X86-API19-PROXY
+          path: |
+            dashboard-lab/results/
+            !dashboard-lab/results/apks/
+          retention-days: 7
