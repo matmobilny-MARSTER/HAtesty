@@ -1,5 +1,5 @@
 param(
- [string]$Adb="adb.exe",[string]$Serial="AU1A1917000419",
+ [string]$Adb="adb.exe",[Parameter(Mandatory=$true)][string]$Serial,
  [string]$FFmpeg="ffmpeg.exe",[string]$Tesseract="tesseract.exe",
  [ValidateRange(1,30)][int]$Samples=10,
  [string]$OutDir=("latency-"+(Get-Date -Format "yyyyMMdd-HHmmss"))
