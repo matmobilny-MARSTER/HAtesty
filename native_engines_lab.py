@@ -71,6 +71,8 @@ def run_native(rig,cg,quota,mode,bridge):
         row={'mode':mode,'cycle':i+1,'key':key,'quota_pct':quota,'pass':False,'measurement_scope':'API19 x86 emulator','transport':'HTTP MPEG-TS remux' if mode=='mediacodec' else 'RTSP TCP requested','target_fps':15}
         try:
             if not installed:raise RuntimeError('APK build/install unavailable')
+            if mode=='ffmpeg' and (not (OUT/'native-build/codec-abi.txt').exists() or 'lib/x86/libhalabdemux.so' not in (OUT/'native-build/codec-abi.txt').read_text()):
+                row['reason']='BUILD_BLOCKED_MISSING_JNI';rows.append(row);sl.write_json(out/'cycles.json',rows);print('ENGINE',json.dumps(row),flush=True);continue
             wait_clear(rig)
             row['before']=sl.consumers(rig)
             if row['before'] or bridge.active:raise RuntimeError('prior session still active')
@@ -117,7 +119,7 @@ def aggregate(rows):
             def med(key):
                 v=[r[key] for r in ok if isinstance(r.get(key),(int,float))]
                 return statistics.median(v) if v else None
-            groups[f'{quota}-{mode}']={'planned':10,'attempted':len(rr),'passed':len(ok),'median_startup_ms_success_only':med('startup_ms'),'median_fps_success_only':med('fps'),'median_release_ms_success_only':med('release_ms'),'median_cpu_pct_one_core':med('cpu_pct_one_core'),'median_app_pss_peak_sample_kib':med('app_pss_peak_sample_kib'),'median_mediaserver_pss_peak_sample_kib':med('mediaserver_pss_peak_sample_kib'),'warm_memory_samples_kib':[r.get('pss_after_kib') for r in rr],'physical_panel':'NOT_TESTED'}
+            groups[f'{quota}-{mode}']={'planned':10,'attempted':sum(r.get('reason')!='BUILD_BLOCKED_MISSING_JNI' for r in rr),'blocked':sum(r.get('reason')=='BUILD_BLOCKED_MISSING_JNI' for r in rr),'passed':len(ok),'median_startup_ms_success_only':med('startup_ms'),'median_fps_success_only':med('fps'),'median_release_ms_success_only':med('release_ms'),'median_cpu_pct_one_core':med('cpu_pct_one_core'),'median_app_pss_peak_sample_kib':med('app_pss_peak_sample_kib'),'median_mediaserver_pss_peak_sample_kib':med('mediaserver_pss_peak_sample_kib'),'warm_memory_samples_kib':[r.get('pss_after_kib') for r in rr],'physical_panel':'NOT_TESTED'}
     return groups
 def main():
     cg=Path(os.environ['PHILIPS_CGROUP']);rig=sl.SignalRig();cache=lab=bridge=None;rows=[]
