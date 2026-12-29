@@ -12,3 +12,6 @@ In another terminal:
 Replace addresses/paths; firewall only private LAN. Script checks API19, ARMv7, rpa184, uses lab package IDs only; force-stops only lab APKs. Do not expose port publicly or publish raw physical output. Production app remains unchanged. If it is running, note its background load; use consistent conditions for all variants. Repeat in reverse order using --modes canvas views lite webview gecko. For extended stability use --seconds 3600 --taps 100 (up to 1h in this example); do separate 72h qualification later. Compare identical network, ambient temp and screen brightness, then integrate only after actual HA auth, WebSocket, layout, events and safety-critical controls are implemented and verified.
  
 Licensing: GeckoView MPL 2.0 plus notices; pinned dependency used for testing, old Android and browsers need security review. No personal data in public fixture. Android framework renderers have no bundled browser dependency. CI artifacts are debug signed, not production release.
+
+
+CI touch preflight: screenshot-confirm the stock KitKat immersive prompt and dismiss it before timing; the prompt otherwise absorbs touch even when secure setting reports confirmed. Raw screenshots and app touch log are included. Native Views skip identical text updates; Canvas redraws changed snapshots and acknowledges complete JPEG batches from a draw callback.

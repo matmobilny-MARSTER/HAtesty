@@ -23,6 +23,18 @@ def main():
     if a.kind=="PHYSICAL_ARMV7" and ("armeabi-v7a" not in abi or "rpa184" not in props["ro.product.device"]):raise RuntimeError("not expected Philips")
     if a.kind=="X86_API19_PROXY" and ("x86" not in abi or not a.serial.startswith("emulator-")):raise RuntimeError("not x86 emulator")
     wh=shell("wm","size");matches=re.findall(r"(\d+)x(\d+)",wh);w,hh=map(int,matches[-1]);w,hh=max(w,hh),min(w,hh)
+    def capture(path):
+        adb("shell","screencap","-p","/data/local/tmp/matdash.png")
+        adb("pull","/data/local/tmp/matdash.png",path)
+    def immersive_prompt(path):
+        # KitKat 1280x800 stock CI prompt (two solid blue regions, distinct from dashboard).
+        from PIL import Image
+        with Image.open(path) as im:
+            im=im.convert("RGB");width,height=im.size
+            def blue(x,y):
+                rgb=im.getpixel((round(x*width/1280),round(y*height/800)))
+                return all(abs(c-t)<=8 for c,t in zip(rgb,(100,177,234)))
+            return blue(500,50) and blue(700,130) and blue(770,150)
     def report(run):return json.load(urlopen(a.server+"/report?run="+run,timeout=4))
     def hostcpu():
         if not a.cgroup:return None
@@ -70,11 +82,26 @@ def main():
             adb("shell","screencap","-p","/data/local/tmp/matdash.png",check=False);adb("pull","/data/local/tmp/matdash.png",d/"screen-before.png",check=False)
             if "mCurrentFocus" in focus and not any(pkg in line for line in focus.splitlines() if "mCurrentFocus" in line):
                 raise RuntimeError("Dashboard not focused; inspect system overlay in screen-before.png")
-            samples=[];prev={};tapresults=[];next_tap=ready+3;next_sample=ready;deadline=ready+a.seconds
+            # First-use system confirmation is not a dashboard event. Wait until it can
+            # appear, inspect screenshot, accept only the verified stock CI prompt.
+            time.sleep(3)
+            capture(d/"screen-touch-preflight.png")
+            if a.kind=="X86_API19_PROXY" and immersive_prompt(d/"screen-touch-preflight.png"):
+                result["immersive_prompt_detected"]=True
+                adb("shell","input","touchscreen","tap",round(w*738/1280),round(hh*140/800))
+                time.sleep(2)
+                capture(d/"screen-touch-confirmed.png")
+                if immersive_prompt(d/"screen-touch-confirmed.png"):
+                    raise RuntimeError("Immersive confirmation still visible; no dashboard touch measurements")
+            elif a.kind=="PHYSICAL_ARMV7" and immersive_prompt(d/"screen-touch-preflight.png"):
+                raise RuntimeError("Confirm Android full-screen message manually and rerun physical test")
+            # Start 55s measurement after preflight, not after launch.
+            measured=time.monotonic()
+            samples=[];prev={};tapresults=[];next_tap=measured+1;next_sample=measured;deadline=measured+a.seconds
             while time.monotonic()<deadline:
                 if len(tapresults)<a.taps and time.monotonic()>=next_tap:
                     old=report(run)["seq"];t=time.monotonic()
-                    tap_output=adb("shell","input","tap",round(w*160/1280),round(hh*120/800))
+                    tap_output=adb("shell","input","touchscreen","tap",round(w*160/1280),round(hh*120/800))
                     if re.search(r"Error|Exception|usage:",tap_output,re.I):raise RuntimeError("ADB tap failed: "+tap_output)
                     mark=None;action=None
                     while time.monotonic()-t<4:
@@ -92,6 +119,7 @@ def main():
             end=time.monotonic();after=hostcpu();rr=report(run);events=rr["events"]
             (d/"events.json").write_text(json.dumps(events,indent=2));(d/"samples.json").write_text(json.dumps(samples,indent=2));(d/"taps.json").write_text(json.dumps(tapresults,indent=2))
             adb("shell","screencap","-p","/data/local/tmp/matdash.png",check=False);adb("pull","/data/local/tmp/matdash.png",d/"screen.png",check=False)
+            if a.kind=="X86_API19_PROXY":(d/"touch-log.txt").write_text(adb("logcat","-d","-s","MATDASH:I",check=False))
             rts=[x["tap_dispatch_to_render_ms"] for x in tapresults if x["tap_dispatch_to_render_ms"] is not None]
             mem=[x["aggregate_pss_kib"] for x in samples if x["aggregate_pss_kib"] is not None];cpu=[x["aggregate_cpu_pct_total"] for x in samples if x["aggregate_cpu_pct_total"] is not None]
             jpeg=[x for x in events if x["kind"]=="jpeg"];rounds=[x for x in events if x["kind"]=="jpeg_drawn"]
@@ -99,7 +127,7 @@ def main():
             # per-camera request cadence, not only total request count
             cadence={str(i):[y["t"]-x["t"] for x,y in zip([e for e in jpeg if e["camera"]==i],[e for e in jpeg if e["camera"]==i][1:])] for i in range(5)}
             jpeg_ok=len(rounds)>=3 and all(len(v)>=2 and all(12<=x<=19 for x in v) for v in cadence.values())
-            result.update(taps_pass=len(rts),taps_requested=a.taps,median_tap_proxy_ms=median(rts),max_tap_proxy_ms=max(rts) if rts else None,median_pss_kib=median(mem),peak_pss_kib=max(mem) if mem else None,pss_last_minus_first_kib=mem[-1]-mem[0] if len(mem)>1 else None,median_cpu_pct_guest_total=median(cpu),host_emulator_cpu_pct_one_core=100*(after-before)/1e6/(end-begin) if after is not None and before is not None else None,jpeg_ready_rounds=len(rounds),jpeg_requests=len(jpeg),jpeg_cadence_s=cadence,jpeg_draw_intervals_s=intervals,measurement_s=end-ready,pass_=False)
+            result.update(taps_pass=len(rts),taps_requested=a.taps,median_tap_proxy_ms=median(rts),max_tap_proxy_ms=max(rts) if rts else None,median_pss_kib=median(mem),peak_pss_kib=max(mem) if mem else None,pss_last_minus_first_kib=mem[-1]-mem[0] if len(mem)>1 else None,median_cpu_pct_guest_total=median(cpu),host_emulator_cpu_pct_one_core=100*(after-before)/1e6/(end-begin) if after is not None and before is not None else None,jpeg_ready_rounds=len(rounds),jpeg_requests=len(jpeg),jpeg_cadence_s=cadence,jpeg_draw_intervals_s=intervals,measurement_s=end-measured,pass_=False)
             result["pass"]=len(rts)==a.taps and jpeg_ok and len(mem)>=2 and len(cpu)>=1
             result.pop("pass_",None)
         except Exception as e:result["error"]=str(e)
@@ -109,4 +137,5 @@ def main():
     (out/"summary.json").write_text(json.dumps({"device":props,"screen":[w,hh],"kind":a.kind,"results":summaries},indent=2))
     return 0 if all(x["pass"] for x in summaries) else 1
 if __name__=="__main__":raise SystemExit(main())
+
 

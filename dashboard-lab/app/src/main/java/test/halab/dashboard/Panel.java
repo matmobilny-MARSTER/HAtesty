@@ -15,7 +15,7 @@ public final class Panel extends Activity {
  final Handler h=new Handler(); final ExecutorService io=Executors.newSingleThreadExecutor();
  String base,mode,query; volatile boolean stopped; String[] labels=new String[12]; Bitmap[] images=new Bitmap[5];
  View[] tile=new View[12]; ImageView[] pics=new ImageView[5]; FrameLayout root; Dashboard canvas;
- WebView web; Object gecko; int state=-1, seq=-1, pending=-1; long nextJpeg; boolean busy=false;
+ WebView web; Object gecko; int state=-1, seq=-1, pending=-1, pendingJpeg=-1; long nextJpeg; boolean busy=false;
  @Override public void onCreate(Bundle b){super.onCreate(b);
    getWindow().getDecorView().setSystemUiVisibility(5894);
    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -44,11 +44,13 @@ public final class Panel extends Activity {
  final Runnable poll=new Runnable(){public void run(){if(stopped)return;if(!busy){busy=true;io.execute(new Runnable(){public void run(){
    try{final JSONObject data=json("/api/states"+query);final Bitmap[] fresh=new Bitmap[5];boolean due=SystemClock.elapsedRealtime()>=nextJpeg;
      if(due){nextJpeg=SystemClock.elapsedRealtime()+15000;for(int i=0;i<5;i++){byte[] b=get("/jpeg/"+i+query);fresh[i]=BitmapFactory.decodeByteArray(b,0,b.length);}}
-     h.post(new Runnable(){public void run(){if(stopped)return;apply(data);for(int i=0;i<5;i++)if(fresh[i]!=null){images[i]=fresh[i];if(pics[i]!=null)pics[i].setImageBitmap(fresh[i]);}if(canvas!=null)canvas.invalidate();if(due&&fresh[4]!=null)mark("jpeg_drawn",data.optInt("seq"));}});
+     h.post(new Runnable(){public void run(){if(stopped)return;apply(data);boolean all=due;for(int i=0;i<5;i++)if(fresh[i]!=null){images[i]=fresh[i];if(pics[i]!=null)pics[i].setImageBitmap(fresh[i]);}else all=false;
+       if(all){final int id=data.optInt("seq");if(canvas!=null){pendingJpeg=id;canvas.invalidate();}else if(root!=null){root.postOnAnimation(new Runnable(){public void run(){root.postOnAnimation(new Runnable(){public void run(){mark("jpeg_drawn",id);}});}});}}}});
    }catch(Exception e){android.util.Log.w("MATDASH","poll error",e);}finally{h.post(new Runnable(){public void run(){busy=false;}});}
  }});}h.postDelayed(this,1000);}};
- void apply(JSONObject data){JSONArray a=data.optJSONArray("tiles");if(a==null)return;for(int i=0;i<12;i++){labels[i]=a.optString(i,"?");if(tile[i]!=null)((TextView)tile[i]).setText(labels[i]);}
-   int now=data.optInt("seq");state=data.optInt("state");if(canvas!=null)canvas.invalidate();
+ void apply(JSONObject data){JSONArray a=data.optJSONArray("tiles");if(a==null)return;int now=data.optInt("seq");if(now<seq)return;boolean changed=false;
+   for(int i=0;i<12;i++){String next=a.optString(i,"?");if(!next.equals(labels[i])){labels[i]=next;changed=true;if(tile[i]!=null)((TextView)tile[i]).setText(next);}}
+   state=data.optInt("state");if(canvas!=null&&(changed||now!=seq))canvas.invalidate();
    if(now!=seq){seq=now;if(canvas!=null){pending=now;}else if(root!=null){final int id=now;root.postOnAnimation(new Runnable(){public void run(){root.postOnAnimation(new Runnable(){public void run(){mark("render",id);}});}});}}
  }
  void mark(final String type,final int id){if(stopped)return;io.execute(new Runnable(){public void run(){try{get("/mark"+query+"&type="+type+"&seq="+id);}catch(Exception ignored){}}});}
@@ -59,9 +61,11 @@ public final class Panel extends Activity {
    for(int i=0;i<12;i++)box(c,labels[i],16+(i%4)*312,80+(i/4)*100,296,84);
    for(int i=0;i<5;i++){float x=16+i*250;box(c,"Camera "+(i+1),x,400,240,240);if(images[i]!=null)c.drawBitmap(images[i],null,new RectF(x,400,x+240,640),p);}
    box(c,"Five cameras • JPEG every 15 s",16,668,1248,60);c.restore();
+   if(pendingJpeg>=0){final int id=pendingJpeg;pendingJpeg=-1;post(new Runnable(){public void run(){mark("jpeg_drawn",id);}});}
    if(pending>=0){final int id=pending;pending=-1;post(new Runnable(){public void run(){mark("render",id);}});}
    }
    @Override public boolean onTouchEvent(android.view.MotionEvent e){if(e.getAction()==MotionEvent.ACTION_UP){float x=e.getX()*1280/getWidth(),y=e.getY()*800/getHeight();if(x>=16&&x<=312&&y>=80&&y<=164)action();}return true;}
  }
+ @Override public boolean dispatchTouchEvent(MotionEvent e){if(e.getAction()==MotionEvent.ACTION_UP)android.util.Log.i("MATDASH","touch_up x="+e.getX()+" y="+e.getY());return super.dispatchTouchEvent(e);}
  @Override protected void onDestroy(){stopped=true;h.removeCallbacksAndMessages(null);if(web!=null){web.stopLoading();web.destroy();}if(gecko!=null)try{gecko.getClass().getMethod("stop").invoke(gecko);}catch(Exception ignored){}io.shutdownNow();super.onDestroy();}
 }
