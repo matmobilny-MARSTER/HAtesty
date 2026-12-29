@@ -232,7 +232,7 @@ class Lab:
         # A first-use decoder cache may legitimately grow. Compare warmed checkpoints 10 and 50.
         growth=None
         by_cycle={r['cycle']:r['pss_kib'] for r in checkpoints_pss}
-        if all(c in by_cycle for c in (10,20,30,N)):
+        if 10 in by_cycle and N in by_cycle:
             growth=by_cycle[N]-by_cycle[10]
         # A repeated rising trend is a flag, not proof of leak; explicit provisional gate.
         memory_pass=(growth is not None and growth<=max(32*1024,int(by_cycle[10]*.20)) and bool(ready_pss) and bool(final_pss))

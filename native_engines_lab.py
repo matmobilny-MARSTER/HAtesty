@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Real synthetic transport and x86 emulator measurements, never RK3188 VPU measurement."""
+import json, os, re, statistics, subprocess as sp, threading, time, sys
+from pathlib import Path
+from types import SimpleNamespace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import signal_lab as sl
+from adaptive_lab import Cache
+from lab import OUT, FF
+assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('GITHUB_REPOSITORY')=='matmobilny-MARSTER/HAtesty'
+# Five identical-format cameras; rotate IDs for all engines. 10 cycles/engine/quota, 100 total.
+sl.PROFILES=[(f'cam{i}',640,360,15,'512k','baseline') for i in range(5)]
+sl.META={p[0]:dict(width=p[1],height=p[2],fps=p[3],bitrate=p[4],h264=p[5]) for p in sl.PROFILES}
+sl.SCHEDULE=[dict(key=f'cam{i%5}',mode=m,fps=15,rep=i//5+1) for i in range(10) for m in ('mse','webrtc')]
+sl.N=len(sl.SCHEDULE)
+original_sample=sl.sample
+def sample(cg,phase,cycle,with_pss=False):
+    return original_sample(cg,phase,cycle,with_pss or phase=='playing')
+sl.sample=sample
+class Transport:
+    """MPEG-TS HTTP relay for platform MediaExtractor. RTSP origin is identical, not direct RTSP.
+    Only one selected source, copy without re-encoding; not a production server."""
+    def __init__(self,rig):
+        self.rig=rig;self.active=0;self.lock=threading.Lock()
+        relay=self
+        class H(BaseHTTPRequestHandler):
+            def log_message(self,*a):pass
+            def do_GET(self):
+                key=self.path.partition('?')[0].removeprefix('/ts/')
+                if key not in rig.keys:return self.send_error(404)
+                with relay.lock:
+                    if relay.active:return self.send_error(503)
+                    relay.active+=1
+                proc=None
+                try:
+                    proc=sp.Popen([FF,'-nostdin','-hide_banner','-loglevel','error','-rtsp_transport','tcp','-timeout','4000000','-i',f'rtsp://127.0.0.1:{rig.relay[1]}/{key}','-map','0:v:0','-c','copy','-f','mpegts','-flush_packets','1','pipe:1'],stdout=sp.PIPE,stderr=sp.DEVNULL)
+                    self.send_response(200);self.send_header('Content-Type','video/mp2t');self.send_header('Connection','close');self.end_headers()
+                    self.connection.settimeout(4)
+                    # Bound even if client keeps connection open.
+                    end=time.monotonic()+15
+                    while time.monotonic()<end:
+                        data=proc.stdout.read1(1316)
+                        if not data:break
+                        self.wfile.write(data);self.wfile.flush()
+                except (OSError,ValueError):pass
+                finally:
+                    if proc is not None:
+                        proc.terminate()
+                        try:proc.wait(timeout=2)
+                        except sp.TimeoutExpired:proc.kill();proc.wait()
+                    with relay.lock:relay.active-=1
+        self.server=ThreadingHTTPServer(('127.0.0.1',8767),H);self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
+    def close(self):self.server.shutdown();self.server.server_close()
+def pss(pkg):
+    m=re.search(r'^\s*TOTAL\s+(\d+)',sl.adb('shell','dumpsys','meminfo',pkg),re.M)
+    return int(m[1]) if m else None
+def wait_clear(rig,timeout=4):
+    start=time.monotonic()
+    while time.monotonic()-start<timeout:
+        if sl.consumers(rig)==0:return round((time.monotonic()-start)*1000)
+        time.sleep(.15)
+    return None
+def run_native(rig,cg,quota,mode,bridge):
+    pkg='test.halab.engines.'+('vlc' if mode=='vlc' else 'codec')
+    out=OUT/f'comparison-{quota}-{mode}';out.mkdir(exist_ok=True)
+    sl.adb('shell','am','force-stop',pkg)
+    installed='package:' in sl.adb('shell','pm','path',pkg)
+    rows=[]
+    for i in range(10):
+        key=f'cam{i%5}';token=f'{quota}-{mode}-{i+1}'
+        row={'mode':mode,'cycle':i+1,'key':key,'quota_pct':quota,'pass':False,'measurement_scope':'API19 x86 emulator','transport':'HTTP MPEG-TS remux' if mode=='mediacodec' else 'RTSP TCP requested','target_fps':15}
+        try:
+            if not installed:raise RuntimeError('APK build/install unavailable')
+            wait_clear(rig)
+            row['before']=sl.consumers(rig)
+            if row['before'] or bridge.active:raise RuntimeError('prior session still active')
+            sl.adb('logcat','-c')
+            uri=(f'http://10.0.2.2:8767/ts/{key}' if mode=='mediacodec' else f'rtsp://10.0.2.2:{rig.relay[1]}/{key}')
+            start=time.monotonic();cpu=sl.cpu_stat(cg);row['pss_before_kib']=pss(pkg)
+            sl.adb('shell','am','start','-W','-n',pkg+'/test.halab.engines.Panel','--es','mode',mode,'--es','url',uri,'--es','token',token,timeout=20)
+            max_clients=0;mem=[];sysmem=[];log='';measure_start=time.monotonic()
+            while time.monotonic()-measure_start<20:
+                max_clients=max(max_clients,sl.consumers(rig))
+                log=sl.adb('logcat','-d','-s','HALABENG:I',timeout=10)
+                if 'RESULT '+token+' ' in log:break
+                if time.monotonic()-measure_start>1:
+                    a=pss(pkg);b=pss('mediaserver')
+                    if a is not None:mem.append(a)
+                    if b is not None:sysmem.append(b)
+                time.sleep(.25)
+            elapsed=time.monotonic()-start;after=sl.cpu_stat(cg)
+            row.update(cpu_pct_one_core=(after['usage_usec']-cpu['usage_usec'])/1e6/elapsed*100,app_pss_peak_sample_kib=max(mem,default=None),mediaserver_pss_peak_sample_kib=max(sysmem,default=None),max_consumers=max_clients)
+            m=re.search(r'RESULT '+re.escape(token)+r' (\S+) startup_ms=(-?\d+) fps=([\d.]+) frames=(\d+) release_ms=(\d+) released=(\w+) codec=(\S+)',log)
+            if m:
+                row.update(reason=m[1],startup_ms=int(m[2]),fps=float(m[3]),frames=int(m[4]),release_ms=int(m[5]),released=m[6]=='true',codec=m[7])
+            else:row['reason']='no_result_timeout'
+            (out/f'{i+1}.log').write_text(log)
+            row['natural_consumer_release_ms']=wait_clear(rig)
+            row['after']=sl.consumers(rig);row['pss_after_kib']=pss(pkg)
+            row['pass']=row.get('reason')=='played' and 0<=row.get('startup_ms',-1)<=8000 and row.get('fps',0)>=11.25 and row.get('release_ms',99999)<=3000 and row.get('released') and max_clients==1 and row['after']==0
+            # A force stop is a recovery action, never counted as a natural release pass.
+            if not row.get('released') or row['after']:
+                row['forced_recovery']=True
+                sl.adb('shell','am','force-stop',pkg);wait_clear(rig,18)
+        except Exception as e:
+            row['error']=str(e);row['forced_recovery']=True
+            sl.adb('shell','am','force-stop',pkg);wait_clear(rig,18)
+        rows.append(row);sl.write_json(out/'cycles.json',rows);print('ENGINE',json.dumps(row),flush=True)
+    sl.adb('shell','am','force-stop',pkg);wait_clear(rig)
+    return rows
+def aggregate(rows):
+    groups={}
+    for quota in (200,100):
+        for mode in ('mse','webrtc','vlc','mediacodec','ffmpeg'):
+            rr=[r for r in rows if r.get('quota_pct')==quota and r.get('mode')==mode]
+            ok=[r for r in rr if r.get('pass')]
+            def med(key):
+                v=[r[key] for r in ok if isinstance(r.get(key),(int,float))]
+                return statistics.median(v) if v else None
+            groups[f'{quota}-{mode}']={'planned':10,'attempted':len(rr),'passed':len(ok),'median_startup_ms_success_only':med('startup_ms'),'median_fps_success_only':med('fps'),'median_release_ms_success_only':med('release_ms'),'median_cpu_pct_one_core':med('cpu_pct_one_core'),'median_app_pss_peak_sample_kib':med('app_pss_peak_sample_kib'),'median_mediaserver_pss_peak_sample_kib':med('mediaserver_pss_peak_sample_kib'),'warm_memory_samples_kib':[r.get('pss_after_kib') for r in rr],'physical_panel':'NOT_TESTED'}
+    return groups
+def main():
+    cg=Path(os.environ['PHILIPS_CGROUP']);rig=sl.SignalRig();cache=lab=bridge=None;rows=[]
+    try:
+        cache=Cache(SimpleNamespace(keys=rig.keys,urls=rig.urls));cache.visible('philips-lab',True);cache.wait_ready(timeout=35)
+        lab=sl.Lab(rig,cache,cg);bridge=Transport(rig)
+        for quota in (200,100):
+            lab.run(quota)
+            go=OUT/f'signal-gecko-{quota}pct'
+            gr=json.loads((go/'cycles.json').read_text());samples=json.loads((go/'samples.json').read_text());events=json.loads((go/'events.json').read_text())
+            for row in gr:
+                row['quota_pct']=quota;row['measurement_scope']='API19 x86 emulator'
+                mem=[s['pss_kib'] for s in samples if s.get('phase')=='playing' and s.get('cycle')==row['cycle'] and s.get('pss_complete')]
+                row['app_pss_peak_sample_kib']=max(mem,default=None)
+                for a,b in zip(events,events[1:]):
+                    if a.get('phase')=='playing' and a.get('cycle')==row['cycle'] and b.get('cycle')==row['cycle']:
+                        dt=b['host_monotonic_s']-a['host_monotonic_s']
+                        if dt>0:row['cpu_pct_one_core']=(b['host_cpu']['usage_usec']-a['host_cpu']['usage_usec'])/1e6/dt*100
+                rows.append(row)
+            # Each native engine uses separate synthetic Activity. No simultaneous Gecko live session.
+            for mode in ('vlc','mediacodec','ffmpeg'):
+                rows.extend(run_native(rig,cg,quota,mode,bridge))
+                sl.write_json(OUT/'engine-cycles.json',rows)
+                sl.write_json(OUT/'engine-summary.json',aggregate(rows))
+        summary=aggregate(rows);print('ENGINE_SUMMARY',json.dumps(summary),flush=True)
+        return 0 if len(rows)==100 and all(r.get('pass') for r in rows) else 1
+    finally:
+        if bridge:bridge.close()
+        if lab:lab.close()
+        if cache:cache.close()
+        rig.close()
+if __name__=='__main__':sys.exit(main())

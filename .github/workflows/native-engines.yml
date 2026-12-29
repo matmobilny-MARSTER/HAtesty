@@ -1,0 +1,30 @@
+name: Philips API19 native engine comparison
+on:
+  push:
+    branches: [lab/native-engines-api19]
+    paths: ['.github/workflows/native-engines.yml','android/native-engines/**','scripts/native-engines-build.sh','scripts/philips.sh','native_engines_lab.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-engines-api19
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.repository == 'matmobilny-MARSTER/HAtesty' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash scripts/philips.sh
+        env:
+          SIGNAL_SWEEP: '1'
+          NATIVE_ENGINES: '1'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-engines-api19-results
+          path: results/
+          retention-days: 7

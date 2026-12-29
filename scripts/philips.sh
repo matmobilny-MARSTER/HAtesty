@@ -166,7 +166,10 @@ curl -fsSL --retry 2 --max-time 120 https://github.com/bluenviron/mediamtx/relea
 tar -xzf .lab-tools/mediamtx.tar.gz -C .lab-tools mediamtx
 sha256sum .lab-tools/go2rtc .lab-tools/mediamtx | tee results/live-tools-sha256.txt
 export PHILIPS_CGROUP="$CG" PHILIPS_UNIT="$UNIT"
-if [[ "${SIGNAL_SWEEP:-0}" == 1 ]]; then
+if [[ "${NATIVE_ENGINES:-0}" == 1 ]]; then
+  bash scripts/native-engines-build.sh || echo "Native build incomplete; recording available engines" | tee results/native-build-warning.txt
+  python3 native_engines_lab.py || status=1
+elif [[ "${SIGNAL_SWEEP:-0}" == 1 ]]; then
   python3 signal_lab.py || status=1
 else
   python3 gecko_live_lab.py || status=1
