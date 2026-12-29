@@ -1,0 +1,16 @@
+plugins { id 'com.android.application' version '8.5.2' }
+android {
+ namespace 'test.halab.physical'
+ compileSdk 34
+ buildFeatures { buildConfig true }
+ defaultConfig { applicationId 'test.halab.physical'; minSdk 19; targetSdk 19; versionCode 1; versionName '1.0-lab'; ndk { abiFilters 'armeabi-v7a' } }
+ flavorDimensions += 'engine'
+ productFlavors {
+  platform { dimension 'engine'; applicationIdSuffix '.platform' }
+  vlc { dimension 'engine'; applicationIdSuffix '.vlc' }
+  ffmpeg { dimension 'engine'; applicationIdSuffix '.ffmpeg' }
+ }
+ compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+ packagingOptions { jniLibs { useLegacyPackaging true } }
+}
+dependencies { vlcImplementation 'org.videolan.android:libvlc-all:3.3.13' }
