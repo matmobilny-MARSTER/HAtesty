@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import contextlib, resource, urllib.error
 
 class CameraRig:
-    def __init__(self,site,n,fps):
+    def __init__(self,site,n,fps,emulator=False):
         self.site=site; self.keys=[f'cam{i}' for i in range(n)]
         self.publishers=[]; self.origin=self.relay=None
         try:
@@ -21,7 +21,7 @@ class CameraRig:
                 self.publishers.append((p,0,0,log))
             time.sleep(2)
             if any(p[0].poll() is not None for p in self.publishers):raise RuntimeError('publisher failed')
-            self.relay=server('adaptive_relay_'+site,self.urls)
+            self.relay=server('adaptive_relay_'+site,self.urls,emulator=emulator)
         except BaseException:self.close();raise
     def close(self):
         stop(self.relay)

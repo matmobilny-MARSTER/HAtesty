@@ -25,8 +25,12 @@ public class Panel extends Activity {
             session.open(runtime);
             view.setSession(session);
             String profile=getIntent().getStringExtra("profile");
-            if(!"g200".equals(profile)&&!"g100".equals(profile)) profile="g200";
-            session.loadUri("http://10.0.2.2:8765/gecko.html?profile="+profile);
+            if("l200".equals(profile)||"l100".equals(profile))
+                session.loadUri("http://10.0.2.2:8766/?profile="+profile);
+            else {
+                if(!"g200".equals(profile)&&!"g100".equals(profile)) profile="g200";
+                session.loadUri("http://10.0.2.2:8765/gecko.html?profile="+profile);
+            }
             Log.i("HALAB","LAB_GECKO_SESSION_OPEN "+profile);
         } catch(Throwable ex) {
             Log.e("HALAB","LAB_GECKO_START_ERROR",ex);

@@ -28,7 +28,7 @@ jobs:
   philips-api19:
     if: github.event.repository.private == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:

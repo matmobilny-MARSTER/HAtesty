@@ -23,9 +23,12 @@ def fixture(name,w,h,fps,codec,rate):
     args+=[str(path)]
     run(args)
     return path
-def server(name,streams):
+def server(name,streams,emulator=False):
     api,rtsp,rtc=port(),port(),port()
     config={'api':{'listen':f'127.0.0.1:{api}'},'rtsp':{'listen':f'127.0.0.1:{rtsp}'},'webrtc':{'listen':f'127.0.0.1:{rtc}','candidates':[f'127.0.0.1:{rtc}']},'streams':streams}
+    if emulator:
+        config['api']['origin']='*'
+        config['webrtc'].update(candidates=[f'10.0.2.2:{rtc}'],ice_servers=[],filters={'loopback':True})
     conf=WORK/(name+'.json'); conf.write_text(json.dumps(config))
     log=open(OUT/(name+'.log'),'w')
     p=sp.Popen([GO,'-config',str(conf)],stdout=log,stderr=sp.STDOUT,start_new_session=True)
