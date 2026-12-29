@@ -1,0 +1,38 @@
+name: Synthetic HA client laboratory
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/lab.yml','*.py','scripts/**','android/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-ha-client-lab
+  cancel-in-progress: false
+jobs:
+  chrome-h264:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/browser.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chrome-h264-results
+          path: results/
+          retention-days: 7
+  philips-api19:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/philips.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: philips-api19-results
+          path: results/
+          retention-days: 7
