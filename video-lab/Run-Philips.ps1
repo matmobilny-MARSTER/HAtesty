@@ -90,12 +90,8 @@ foreach($engine in $Engines){
  $results|Export-Csv "$dir/cycles.csv" -NoTypeInformation
  Get-Content "$dir/logcat.txt"|Select-String -Pattern 'OMX\.|Rockchip|rkvpu|MediaCodec|mediacodec|VPU|avcodec'|Out-File -Encoding utf8 "$dir/codec-evidence.txt"
  $pass=@($results|Where-Object {$_.screen_pass -eq $true -and $_.release_ms -le 3000}).Count
- $readerSamples=@();if(Test-Path "$dir/samples.csv"){$readerSamples=@(Import-Csv "$dir/samples.csv" | Where-Object {$_.readers -match '^\d+
- [PSCustomObject]@{engine=$engine;attempted=$results.Count;requested=$Cycles;screen_pass=$pass;reader_samples=$readerSamples.Count;peak_readers=$peakReaders;hardware="REVIEW_REQUIRED";end_to_end_latency="NOT_MEASURED";complete=($results.Count -eq $Cycles -and @($events|Where-Object {$_.event -eq "done"}).Count -gt 0)}|ConvertTo-Json|Set-Content "$dir/summary.json"
-}
-Write-Host "Physical results: $OutDir (local only)"
-})}
+ $readerSamples=@();if(Test-Path "$dir/samples.csv"){$readerSamples=@(Import-Csv "$dir/samples.csv" | Where-Object {$_.readers -match '^\d+$'})}
  $peakReaders=$null;if($readerSamples.Count){$peakReaders=($readerSamples|ForEach-Object {[int]$_.readers}|Measure-Object -Maximum).Maximum}
- [PSCustomObject]@{engine=$engine;attempted=$results.Count;requested=$Cycles;screen_pass=$pass;hardware="REVIEW_REQUIRED";end_to_end_latency="NOT_MEASURED";complete=($results.Count -eq $Cycles -and @($events|Where-Object {$_.event -eq "done"}).Count -gt 0)}|ConvertTo-Json|Set-Content "$dir/summary.json"
+ [PSCustomObject]@{engine=$engine;attempted=$results.Count;requested=$Cycles;screen_pass=$pass;reader_samples=$readerSamples.Count;peak_readers=$peakReaders;hardware="REVIEW_REQUIRED";end_to_end_latency="NOT_MEASURED";complete=($results.Count -eq $Cycles -and @($events|Where-Object {$_.event -eq "done"}).Count -gt 0)}|ConvertTo-Json|Set-Content "$dir/summary.json"
 }
 Write-Host "Physical results: $OutDir (local only)"
