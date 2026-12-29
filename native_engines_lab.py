@@ -13,6 +13,11 @@ sl.PROFILES=[(f'cam{i}',640,360,15,'512k','baseline') for i in range(5)]
 sl.META={p[0]:dict(width=p[1],height=p[2],fps=p[3],bitrate=p[4],h264=p[5]) for p in sl.PROFILES}
 sl.SCHEDULE=[dict(key=f'cam{i%5}',mode=m,fps=15,rep=i//5+1) for i in range(10) for m in ('mse','webrtc')]
 sl.N=len(sl.SCHEDULE)
+QUALIFICATION=os.environ.get('NATIVE_QUALIFICATION','full')
+assert QUALIFICATION in ('full','focus')
+FOCUS=QUALIFICATION=='focus'
+NATIVE_CYCLES=50 if FOCUS else 10
+NATIVE_MODES=('ffmpeg','ffmpeg_direct') if FOCUS else ('ffmpeg','ffmpeg_direct','vlc','mediacodec')
 original_sample=sl.sample
 def sample(cg,phase,cycle,with_pss=False):
     return original_sample(cg,phase,cycle,with_pss or phase=='playing')
@@ -79,7 +84,7 @@ def run_native(rig,cg,quota,mode,bridge):
     sl.adb('shell','am','force-stop',pkg)
     installed='package:' in sl.adb('shell','pm','path',pkg)
     rows=[]
-    for i in range(10):
+    for i in range(NATIVE_CYCLES):
         key=f'cam{i%5}';token=f'{quota}-{mode}-{i+1}'
         row={'mode':mode,'cycle':i+1,'key':key,'quota_pct':quota,'pass':False,'measurement_scope':'API19 x86 emulator','transport':'HTTP MPEG-TS remux' if mode=='mediacodec' else 'RTSP TCP requested','target_fps':15}
         try:
@@ -136,19 +141,22 @@ def run_native(rig,cg,quota,mode,bridge):
 def aggregate(rows):
     groups={}
     for quota in (int(os.environ['NATIVE_QUOTA']),):
-        for mode in ('mse','webrtc','vlc','mediacodec','ffmpeg','ffmpeg_direct'):
+        for mode in (NATIVE_MODES if FOCUS else ('mse','webrtc','vlc','mediacodec','ffmpeg','ffmpeg_direct')):
             rr=[r for r in rows if r.get('quota_pct')==quota and r.get('mode')==mode]
             ok=[r for r in rr if r.get('pass')]
             def med(key):
                 v=[r[key] for r in ok if isinstance(r.get(key),(int,float))]
                 return statistics.median(v) if v else None
-            groups[f'{quota}-{mode}']={'planned':10,'attempted':sum(r.get('reason') not in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'blocked':sum(r.get('reason') in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'not_recorded':10-len(rr),'passed':len(ok),'qualified':len(ok)==10,'median_startup_ms_success_only':med('startup_ms'),'median_fps_success_only':med('fps'),'median_release_ms_success_only':med('release_ms'),'median_cpu_pct_one_core':med('cpu_pct_one_core'),'median_app_pss_peak_sample_kib':med('app_pss_peak_sample_kib'),'median_mediaserver_pss_peak_sample_kib':med('mediaserver_pss_peak_sample_kib'),'warm_memory_samples_kib':[r.get('pss_after_kib') for r in rr],'physical_panel':'NOT_TESTED'}
+            planned=NATIVE_CYCLES if mode in NATIVE_MODES else 10
+            warm=[r['pss_after_kib'] for r in rr if isinstance(r.get('pss_after_kib'),(int,float))]
+            decoders=sorted({r['codec'] for r in rr if r.get('codec')})
+            groups[f'{quota}-{mode}']={'planned':planned,'attempted':sum(r.get('reason') not in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'blocked':sum(r.get('reason') in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'not_recorded':planned-len(rr),'passed':len(ok),'qualified':len(ok)==planned,'decoder_names':decoders,'direct_path_count':sum(r.get('input_path')=='direct' for r in rr),'warm_pss_delta_kib':warm[-1]-warm[0] if len(warm)>1 else None,'forced_recovery_count':sum(bool(r.get('forced_recovery')) for r in rr),'median_startup_ms_success_only':med('startup_ms'),'median_fps_success_only':med('fps'),'median_release_ms_success_only':med('release_ms'),'median_cpu_pct_one_core':med('cpu_pct_one_core'),'median_app_pss_peak_sample_kib':med('app_pss_peak_sample_kib'),'median_mediaserver_pss_peak_sample_kib':med('mediaserver_pss_peak_sample_kib'),'warm_memory_samples_kib':[r.get('pss_after_kib') for r in rr],'physical_panel':'NOT_TESTED'}
     return groups
 def main():
     cg=Path(os.environ['PHILIPS_CGROUP']);rig=sl.SignalRig();cache=lab=bridge=None;rows=[]
     try:
         cache=Cache(SimpleNamespace(keys=rig.keys,urls=rig.urls));cache.visible('philips-lab',True);cache.wait_ready(timeout=35)
-        lab=sl.Lab(rig,cache,cg);bridge=Transport(rig)
+        lab=None if FOCUS else sl.Lab(rig,cache,cg);bridge=Transport(rig)
         for quota in (int(os.environ['NATIVE_QUOTA']),):
             assert quota in (100,200)
             # Fresh independent runner per quota; exercise native candidates before Gecko,
@@ -156,10 +164,11 @@ def main():
             sp.run(['sudo','systemctl','set-property','--runtime',os.environ['PHILIPS_UNIT'],f'CPUQuota={quota}%'],check=True)
             q,period=(cg/'cpu.max').read_text().split();assert q!='max' and int(q)*100//int(period)==quota
             (OUT/'native-cpu.max').write_text((cg/'cpu.max').read_text())
-            for mode in ('ffmpeg','ffmpeg_direct','vlc','mediacodec'):
+            for mode in (tuple(reversed(NATIVE_MODES)) if FOCUS and quota==100 else NATIVE_MODES):
                 rows.extend(run_native(rig,cg,quota,mode,bridge))
                 sl.write_json(OUT/'engine-cycles.json',rows)
                 sl.write_json(OUT/'engine-summary.json',aggregate(rows))
+            if FOCUS:continue
             lab.run(quota)
             go=OUT/f'signal-gecko-{quota}pct'
             gr=json.loads((go/'cycles.json').read_text());samples=json.loads((go/'samples.json').read_text());events=json.loads((go/'events.json').read_text())
@@ -175,7 +184,8 @@ def main():
             sl.write_json(OUT/'engine-cycles.json',rows)
             sl.write_json(OUT/'engine-summary.json',aggregate(rows))
         summary=aggregate(rows);print('ENGINE_SUMMARY',json.dumps(summary),flush=True)
-        return 0 if len(rows)==60 and all(r.get('pass') for r in rows) else 1
+        expected=len(NATIVE_MODES)*NATIVE_CYCLES+(0 if FOCUS else 20)
+        return 0 if len(rows)==expected and all(r.get('pass') for r in rows) else 1
     finally:
         if bridge:bridge.close()
         if lab:lab.close()

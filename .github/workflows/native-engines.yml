@@ -4,6 +4,12 @@ on:
     branches: [lab/native-engines-api19]
     paths: ['.github/workflows/native-engines.yml','android/native-engines/**','scripts/native-engines-build.sh','scripts/philips.sh','native_engines_lab.py']
   workflow_dispatch:
+    inputs:
+      qualification:
+        description: 'Focused 100 cycles per quota or full comparison'
+        type: choice
+        options: [focus, full]
+        default: focus
 permissions:
   contents: read
 concurrency:
@@ -27,6 +33,7 @@ jobs:
           SIGNAL_SWEEP: '1'
           NATIVE_ENGINES: '1'
           NATIVE_QUOTA: ${{ matrix.quota }}
+          NATIVE_QUALIFICATION: ${{ inputs.qualification || 'focus' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
