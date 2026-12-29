@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Real synthetic transport and x86 emulator measurements, never RK3188 VPU measurement."""
-import json, os, re, statistics, subprocess as sp, threading, time, sys
+import json, os, re, statistics, subprocess as sp, threading, time, sys, select
 from pathlib import Path
 from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,20 +28,30 @@ class Transport:
             def do_GET(self):
                 key=self.path.partition('?')[0].removeprefix('/ts/')
                 if key not in rig.keys:return self.send_error(404)
+                # Record legacy Stagefright probe/reconnect attempts. A live relay cannot seek.
+                requested_range=self.headers.get('Range','')
+                safe_range=requested_range if re.fullmatch(r'bytes=\d+-\d*',requested_range) else ('other' if requested_range else 'none')
+                print('TS_RELAY_REQUEST',json.dumps({'key':key,'range':safe_range}),flush=True)
+                if safe_range not in ('none','bytes=0-'):return self.send_error(416)
                 with relay.lock:
                     if relay.active:return self.send_error(503)
                     relay.active+=1
                 proc=None
                 try:
-                    proc=sp.Popen([FF,'-nostdin','-hide_banner','-loglevel','error','-rtsp_transport','tcp','-timeout','4000000','-i',f'rtsp://127.0.0.1:{rig.relay[1]}/{key}','-map','0:v:0','-c','copy','-f','mpegts','-muxdelay','0','-muxpreload','0','-flush_packets','1','pipe:1'],stdout=sp.PIPE,stderr=sp.DEVNULL)
-                    self.send_response(200);self.send_header('Content-Type','video/mp2t');self.send_header('Connection','close');self.end_headers()
+                    proc=sp.Popen([FF,'-nostdin','-hide_banner','-loglevel','error','-rtsp_transport','tcp','-timeout','4000000','-probesize','32768','-analyzeduration','500000','-i',f'rtsp://127.0.0.1:{rig.relay[1]}/{key}','-map','0:v:0','-c','copy','-f','mpegts','-muxdelay','0','-muxpreload','0','-flush_packets','1','pipe:1'],stdout=sp.PIPE,stderr=sp.DEVNULL)
+                    self.send_response(200);self.send_header('Content-Type','video/mp2t');self.send_header('Cache-Control','no-store');self.send_header('Accept-Ranges','none');self.send_header('Connection','close');self.end_headers()
                     self.connection.settimeout(4)
                     # Bound even if client keeps connection open.
-                    end=time.monotonic()+15
+                    end=time.monotonic()+15;sent=0
                     while time.monotonic()<end:
-                        data=proc.stdout.read1(1316)
+                        ready,_,_=select.select([proc.stdout],[],[],min(0.5,max(0,end-time.monotonic())))
+                        if not ready:
+                            if proc.poll() is not None:break
+                            continue
+                        data=os.read(proc.stdout.fileno(),1316)
                         if not data:break
-                        self.wfile.write(data);self.wfile.flush()
+                        self.wfile.write(data);self.wfile.flush();sent+=len(data)
+                    print('TS_RELAY_END',json.dumps({'key':key,'bytes':sent}),flush=True)
                 except (OSError,ValueError):pass
                 finally:
                     if proc is not None:
@@ -105,10 +115,11 @@ def run_native(rig,cg,quota,mode,bridge):
                 row.update(reason=m[1],startup_ms=int(m[2]),fps=float(m[3]),frames=int(m[4]),release_ms=int(m[5]),released=m[6]=='true',codec=m[7])
             else:row['reason']='no_result_timeout'
             (out/f'{i+1}.log').write_text(log)
+            row['stages']=re.findall(r'STAGE '+re.escape(token)+r' ([^\r\n]+)',log)
             row['input_path']='direct' if 'INPUT_PATH '+token+' direct' in log else ('array' if 'INPUT_PATH '+token+' array' in log else None)
             row['natural_consumer_release_ms']=wait_clear(rig)
             row['after']=sl.consumers(rig);row['pss_after_kib']=pss(pkg)
-            row['pass']=row.get('reason')=='played' and 0<=row.get('startup_ms',-1)<=8000 and row.get('fps',0)>=11.25 and row.get('release_ms',99999)<=3000 and row.get('released') and max_clients==1 and row['after']==0 and (mode!='ffmpeg_direct' or row['input_path']=='direct')
+            row['pass']=row.get('reason')=='played' and 0<=row.get('startup_ms',-1)<=8000 and row.get('fps',0)>=11.25 and row.get('release_ms',99999)<=3000 and row.get('released') and max_clients==1 and row['after']==0 and row['natural_consumer_release_ms'] is not None and row['natural_consumer_release_ms']<=3000 and (mode!='ffmpeg_direct' or row['input_path']=='direct')
             # A force stop is a recovery action, never counted as a natural release pass.
             if not row.get('released') or row['after']:
                 row['forced_recovery']=True

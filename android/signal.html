@@ -38,7 +38,18 @@ async function closePlayer(player){
 }
 async function cycle(i){
   const {mode,key,fps:target,rep}=cfg.schedule[i-1];
-  const row={cycle:i,mode,key,target,rep,pass:false},t=performance.now();let p=null,v=null;
+  const row={cycle:i,mode,key,target,rep,pass:false},t=performance.now();let p=null,v=null,pcSeen=null,lastRtcSignature='',lastRtcSample=0;
+  async function observeRtc(force=false){
+    if(mode!=='webrtc')return;
+    const pc=p?.pc||pcSeen;if(!pc)return;pcSeen=pc;
+    const snap={ms:Math.round(performance.now()-t),ice:pc.iceConnectionState,connection:pc.connectionState,signaling:pc.signalingState};
+    for(const [name,desc] of [['local',pc.localDescription],['remote',pc.remoteDescription]])if(desc?.sdp)snap[name+'Codecs']=desc.sdp.split(/\r?\n/).filter(x=>/^a=rtpmap:/i.test(x)).slice(0,30);
+    const sig=JSON.stringify([snap.ice,snap.connection,snap.signaling,snap.localCodecs,snap.remoteCodecs]);
+    if(!force&&sig===lastRtcSignature&&performance.now()-lastRtcSample<1000)return;
+    lastRtcSignature=sig;lastRtcSample=performance.now();
+    try{const stats=await Promise.race([pc.getStats(),pause(250).then(()=>null)]);if(stats)snap.stats=[...stats.values()].filter(x=>['inbound-rtp','candidate-pair','remote-candidate','codec'].includes(x.type)).map(x=>({type:x.type,id:x.id,state:x.state,protocol:x.protocol,bytesReceived:x.bytesReceived,framesDecoded:x.framesDecoded,packetsReceived:x.packetsReceived,mimeType:x.mimeType,nominated:x.nominated})).slice(0,30);}catch(e){snap.statsError=String(e)}
+    (row.rtcTrace??=[]).push(snap);if(row.rtcTrace.length>24)row.rtcTrace.splice(1,1);
+  }
   active=true;grid.hidden=true;live.hidden=false;state.textContent=profile+' '+i+'/'+cfg.cycles+' '+mode;
   await report('phase',{phase:'opening',cycle:i,mode,key});
   try{
@@ -46,7 +57,8 @@ async function cycle(i){
     p=document.createElement('lab-rtc');p.mode=mode;p.media='video';p.visibilityCheck=false;p.visibilityThreshold=0;p.pcConfig={...p.pcConfig,iceServers:[]};p.DISCONNECT_TIMEOUT=0;
     live.append(p);v=p.video;v.muted=true;
     p.src='ws://10.0.2.2:'+cfg.api+'/api/ws?src='+encodeURIComponent(key);
-    const first=await waitFor(()=>v.videoWidth>0&&quality(v).totalVideoFrames>0,8000);
+    if(mode==='webrtc'){try{row.rtcReceiverCodecs=(RTCRtpReceiver.getCapabilities('video')?.codecs||[]).map(x=>x.mimeType+' '+(x.sdpFmtpLine||''));}catch(e){row.rtcCapabilitiesError=String(e);}}
+    const first=await waitFor(async()=>{if(mode==='webrtc')await observeRtc();return v.videoWidth>0&&quality(v).totalVideoFrames>0},8000);
     row.startup_ms=Math.round(performance.now()-t);if(!first)throw Error('no decoded frame');
     await report('phase',{phase:'playing',cycle:i,mode,key});
     const a=quality(v),s=performance.now();
@@ -66,7 +78,7 @@ async function cycle(i){
     const during=await status();row.during=during.total;row.selectedDuring=during.counts[key];
     if(row.fps<Math.max(0.75*target, target>=10?8:3.75)||row.during!==1||row.selectedDuring!==1||!/h264|avc1/i.test(row.codec))throw Error('FPS, codec or consumer qualification');
     row.playbackPass=true;
-  }catch(e){row.error=String(e);if(p?.pc){try{row.ice=p.pc.iceConnectionState;row.connection=p.pc.connectionState;row.signaling=p.pc.signalingState;const s=await p.pc.getStats();row.rtcStats=[...s.values()].filter(x=>['inbound-rtp','candidate-pair','remote-candidate','codec'].includes(x.type)).map(x=>({type:x.type,id:x.id,state:x.state,protocol:x.protocol,bytesReceived:x.bytesReceived,framesDecoded:x.framesDecoded,packetsReceived:x.packetsReceived,mimeType:x.mimeType,nominated:x.nominated})).slice(0,20)}catch(e){row.rtcStatsError=String(e)}}}
+  }catch(e){row.error=String(e);await observeRtc(true);if(p?.pc){try{row.ice=p.pc.iceConnectionState;row.connection=p.pc.connectionState;row.signaling=p.pc.signalingState;const s=await p.pc.getStats();row.rtcStats=[...s.values()].filter(x=>['inbound-rtp','candidate-pair','remote-candidate','codec'].includes(x.type)).map(x=>({type:x.type,id:x.id,state:x.state,protocol:x.protocol,bytesReceived:x.bytesReceived,framesDecoded:x.framesDecoded,packetsReceived:x.packetsReceived,mimeType:x.mimeType,nominated:x.nominated})).slice(0,20)}catch(e){row.rtcStatsError=String(e)}}}
   finally{
     await report('phase',{phase:'closing',cycle:i,mode,key});
     const end=performance.now();
