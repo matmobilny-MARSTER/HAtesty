@@ -2,7 +2,7 @@ package test.halab.physical;
 import android.content.Context;import android.media.*;import android.view.*;import java.nio.ByteBuffer;
 class Engine{
  interface Callback{void error(String e);void info(String k,String v);}
- static {System.loadLibrary("matdemux");}
+ static {System.loadLibrary("avutil");System.loadLibrary("avcodec");System.loadLibrary("avformat");System.loadLibrary("matdemux");}
  static native long open(String url);
  static native int[] dimensions(long p);
  static native byte[] extra(long p);
