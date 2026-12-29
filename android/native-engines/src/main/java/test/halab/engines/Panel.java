@@ -53,13 +53,26 @@ public class Panel extends Activity {
         MediaCodec codec=null;MediaExtractor extractor=null;long ctx=0;
         try{
             MediaFormat fmt;
-            boolean direct="ffmpeg_direct".equals(mode);
+            boolean sized="ffmpeg_sized".equals(mode)||"ffmpeg_pump".equals(mode);
+            boolean pump="ffmpeg_pump".equals(mode);
+            boolean direct="ffmpeg_direct".equals(mode)||sized;
             if("ffmpeg".equals(mode)||direct){
                 System.loadLibrary("halabdemux");
                 ctx=openRtsp(url);if(ctx==0)throw new IllegalStateException("RTSP open failed");
                 int width=direct?widthRtsp(ctx):640,height=direct?heightRtsp(ctx):360;
-                if(width<=0||height<=0){width=640;height=360;Log.i("HALABENG","STAGE "+token+" dimensions_from_lab_profile");}
+                if(width<=0||height<=0){
+                    // Known synthetic source metadata only; never infer production camera dimensions from this.
+                    width=sized?getIntent().getIntExtra("fixture_width",0):640;
+                    height=sized?getIntent().getIntExtra("fixture_height",0):360;
+                    if(width<=0||height<=0||width>1920||height>1080)throw new IllegalStateException("unknown fixture dimensions");
+                    Log.i("HALABENG","STAGE "+token+" dimensions_from_lab_profile");
+                }
                 fmt=MediaFormat.createVideoFormat("video/avc",width,height);
+                if(sized){
+                    int bytes=width*height<=640*360?262144:width*height<=1280*720?524288:1048576;
+                    fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE,bytes);
+                    Log.i("HALABENG","STAGE "+token+" input_size_request "+width+"x"+height+" "+bytes);
+                }
                 byte[] csd=configRtsp(ctx);
                 if(csd!=null && csd.length>0)fmt.setByteBuffer("csd-0",ByteBuffer.wrap(csd));
             }else{
@@ -72,15 +85,18 @@ public class Panel extends Activity {
             codec.configure(fmt,surface,null,0);codec.start();Log.i("HALABENG","STAGE "+token+" codec_started "+name);
             ByteBuffer[] input=codec.getInputBuffers(); MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
             boolean eos=false;long eosAt=0;boolean inputPathLogged=false;
+            if(pump)Log.i("HALABENG","STAGE "+token+" bounded_output_pump");
             while(!stop){
-                int index=eos?-1:codec.dequeueInputBuffer(10000);
+                // Drain ready output before potentially blocking on a network packet.
+                if(pump&&drain(codec,info,0,8))break;
+                int index=eos?-1:codec.dequeueInputBuffer(pump?2000:10000);
                 if(index>=0&&!eos){
                     ByteBuffer buf=input[index];buf.clear();int len;long pts;
                     if(ctx!=0){
-                        if(!inputPathLogged){Log.i("HALABENG","INPUT_PATH "+token+" "+(direct&&buf.isDirect()?"direct":"array"));inputPathLogged=true;}
+                        if(!inputPathLogged){Log.i("HALABENG","INPUT_PATH "+token+" "+(direct&&buf.isDirect()?"direct":"array"));Log.i("HALABENG","STAGE "+token+" input_capacity "+buf.capacity());inputPathLogged=true;}
                         if(direct&&buf.isDirect()){
                             len=readRtspInto(ctx,buf);
-                            if(len==-2||len==-3)throw new IllegalStateException("direct input buffer failed "+len);
+                            if(len==-2||len==-3)throw new IllegalStateException("direct input buffer failed "+len+" capacity="+buf.capacity());
                         }else {byte[] data=readRtsp(ctx);len=data==null?-1:data.length;if(len>=0){if(len>buf.remaining())throw new IllegalStateException("input packet exceeds codec buffer");buf.put(data);}}
                         pts=ptsRtsp(ctx);
                     }
@@ -88,22 +104,45 @@ public class Panel extends Activity {
                     if(len<0){eos=true;eosAt=SystemClock.elapsedRealtime();codec.queueInputBuffer(index,0,0,0,MediaCodec.BUFFER_FLAG_END_OF_STREAM);}
                     else codec.queueInputBuffer(index,0,len,Math.max(0,pts),0);
                 }
-                int out=codec.dequeueOutputBuffer(info,10000);
-                if(out==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){
-                    MediaFormat output=codec.getOutputFormat();
-                    int w=output.getInteger(MediaFormat.KEY_WIDTH),h=output.getInteger(MediaFormat.KEY_HEIGHT);
-                    if(output.containsKey("crop-left")&&output.containsKey("crop-right"))w=output.getInteger("crop-right")-output.getInteger("crop-left")+1;
-                    if(output.containsKey("crop-top")&&output.containsKey("crop-bottom"))h=output.getInteger("crop-bottom")-output.getInteger("crop-top")+1;
-                    Log.i("HALABENG","OUTPUT_FORMAT "+token+" "+w+"x"+h);
+                if(pump){
+                    if(drain(codec,info,2000,8))break;
+                    if(eos&&SystemClock.elapsedRealtime()-eosAt>500)break;
+                }else{
+                    int out=codec.dequeueOutputBuffer(info,10000);
+                    if(out==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){
+                        MediaFormat output=codec.getOutputFormat();
+                        int w=output.getInteger(MediaFormat.KEY_WIDTH),h=output.getInteger(MediaFormat.KEY_HEIGHT);
+                        if(output.containsKey("crop-left")&&output.containsKey("crop-right"))w=output.getInteger("crop-right")-output.getInteger("crop-left")+1;
+                        if(output.containsKey("crop-top")&&output.containsKey("crop-bottom"))h=output.getInteger("crop-bottom")-output.getInteger("crop-top")+1;
+                        Log.i("HALABENG","OUTPUT_FORMAT "+token+" "+w+"x"+h);
+                    }
+                    if(out>=0){codec.releaseOutputBuffer(out,info.size>0);if((info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0)break;}
+                    if(eos&&out<0&&(!direct||SystemClock.elapsedRealtime()-eosAt>500))break;
                 }
-                if(out>=0){codec.releaseOutputBuffer(out,info.size>0);if((info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0)break;}
-                if(eos&&out<0&&(!direct||SystemClock.elapsedRealtime()-eosAt>500))break;
             }
-        }catch(Throwable e){Log.e("HALABENG","decode",e);h.post(()->done("decode_error"));}
+        }catch(Throwable e){Log.e("HALABENG","decode",e);Log.i("HALABENG","DETAIL "+token+" "+e.getClass().getSimpleName()+": "+e.getMessage());h.post(()->done("decode_error"));}
         finally{
             if(codec!=null){try{codec.stop();}catch(Exception ignored){}try{codec.release();}catch(Exception ignored){}}
             if(extractor!=null)extractor.release();if(ctx!=0)closeRtsp(ctx);
         }
+    }
+    // Only the worker touches MediaCodec. Bounded burst; no intentional frame dropping.
+    private boolean drain(MediaCodec codec,MediaCodec.BufferInfo info,long waitUs,int budget){
+        for(int i=0;i<budget&&!stop;i++){
+            int out=codec.dequeueOutputBuffer(info,i==0?waitUs:0);
+            if(out==MediaCodec.INFO_TRY_AGAIN_LATER)return false;
+            if(out==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){
+                MediaFormat f=codec.getOutputFormat();
+                int w=f.getInteger(MediaFormat.KEY_WIDTH),h=f.getInteger(MediaFormat.KEY_HEIGHT);
+                if(f.containsKey("crop-left")&&f.containsKey("crop-right"))w=f.getInteger("crop-right")-f.getInteger("crop-left")+1;
+                if(f.containsKey("crop-top")&&f.containsKey("crop-bottom"))h=f.getInteger("crop-bottom")-f.getInteger("crop-top")+1;
+                Log.i("HALABENG","OUTPUT_FORMAT "+token+" "+w+"x"+h);
+            }else if(out>=0){
+                codec.releaseOutputBuffer(out,info.size>0);
+                if((info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0)return true;
+            }
+        }
+        return false;
     }
     private void done(String reason){
         if(ended)return;ended=true;long end=SystemClock.elapsedRealtime();stop=true;

@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <android/log.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/bsf.h>
 #include <libavutil/time.h>
@@ -60,7 +61,7 @@ JNIEXPORT jint JNICALL FN(readRtspInto)(JNIEnv *e,jclass c,jlong p,jobject buffe
     if(!dst||cap<=0)return -3;
     if(next_packet(x)<0)return -1;
     int size=x->pkt->size;
-    if(size<=0||size>cap){av_packet_unref(x->pkt);return -2;}
+    if(size<=0||size>cap){__android_log_print(ANDROID_LOG_ERROR,"HALABENG","PACKET_CAPACITY size=%d capacity=%lld",size,(long long)cap);av_packet_unref(x->pkt);return -2;}
     memcpy(dst,x->pkt->data,size);
     av_packet_unref(x->pkt);return size;
 }

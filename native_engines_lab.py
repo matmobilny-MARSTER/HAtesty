@@ -10,8 +10,9 @@ from lab import OUT, FF
 assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('GITHUB_REPOSITORY')=='matmobilny-MARSTER/HAtesty'
 # Five identical-format cameras; rotate IDs for all engines. 10 cycles/engine/quota, 120 across two independent matrix jobs.
 QUALIFICATION=os.environ.get('NATIVE_QUALIFICATION','full')
-assert QUALIFICATION in ('full','focus','resolution')
-RESOLUTION=QUALIFICATION=='resolution'
+assert QUALIFICATION in ('full','focus','resolution','optimization')
+OPTIMIZATION=QUALIFICATION=='optimization'
+RESOLUTION=QUALIFICATION in ('resolution','optimization')
 sl.PROFILES=([( 'cam0',640,360,15,'512k','baseline'),
               ( 'cam1',1280,720,15,'1500k','baseline'),
               ( 'cam2',1280,720,25,'2500k','baseline'),
@@ -21,9 +22,9 @@ sl.PROFILES=([( 'cam0',640,360,15,'512k','baseline'),
 sl.META={p[0]:dict(width=p[1],height=p[2],fps=p[3],bitrate=p[4],h264=p[5]) for p in sl.PROFILES}
 sl.SCHEDULE=[dict(key=f'cam{i%5}',mode=m,fps=15,rep=i//5+1) for i in range(10) for m in ('mse','webrtc')]
 sl.N=len(sl.SCHEDULE)
-FOCUS=QUALIFICATION in ('focus','resolution')
+FOCUS=QUALIFICATION in ('focus','resolution','optimization')
 NATIVE_CYCLES=50 if FOCUS else 10
-NATIVE_MODES=('ffmpeg_direct',) if RESOLUTION else (('ffmpeg','ffmpeg_direct') if FOCUS else ('ffmpeg','ffmpeg_direct','vlc','mediacodec'))
+NATIVE_MODES=('ffmpeg_direct','ffmpeg_sized','ffmpeg_pump') if OPTIMIZATION else ('ffmpeg_direct',) if RESOLUTION else (('ffmpeg','ffmpeg_direct') if FOCUS else ('ffmpeg','ffmpeg_direct','vlc','mediacodec'))
 original_sample=sl.sample
 def sample(cg,phase,cycle,with_pss=False):
     return original_sample(cg,phase,cycle,with_pss or phase=='playing')
@@ -96,7 +97,7 @@ def run_native(rig,cg,quota,mode,bridge):
         try:
             if not guest_ready():raise RuntimeError('GUEST_SYSTEM_UNAVAILABLE')
             if not installed:raise RuntimeError('APK build/install unavailable')
-            if mode in ('ffmpeg','ffmpeg_direct') and (not (OUT/'native-build/codec-abi.txt').exists() or 'lib/x86/libhalabdemux.so' not in (OUT/'native-build/codec-abi.txt').read_text()):
+            if mode in ('ffmpeg','ffmpeg_direct','ffmpeg_sized','ffmpeg_pump') and (not (OUT/'native-build/codec-abi.txt').exists() or 'lib/x86/libhalabdemux.so' not in (OUT/'native-build/codec-abi.txt').read_text()):
                 row['reason']='BUILD_BLOCKED_MISSING_JNI';rows.append(row);sl.write_json(out/'cycles.json',rows);print('ENGINE',json.dumps(row),flush=True);continue
             wait_clear(rig)
             row['before']=sl.consumers(rig)
@@ -104,7 +105,7 @@ def run_native(rig,cg,quota,mode,bridge):
             sl.adb('logcat','-c')
             uri=(f'http://10.0.2.2:8767/ts/{key}' if mode=='mediacodec' else f'rtsp://10.0.2.2:{rig.relay[1]}/{key}')
             start=time.monotonic();cpu=sl.cpu_stat(cg);row['pss_before_kib']=pss(pkg)
-            launch=sl.adb('shell','am','start','-W','-n',pkg+'/test.halab.engines.Panel','--es','mode',mode,'--es','url',uri,'--es','token',token,timeout=20)
+            launch=sl.adb('shell','am','start','-W','-n',pkg+'/test.halab.engines.Panel','--es','mode',mode,'--es','url',uri,'--es','token',token,'--ei','fixture_width',str(row['width']),'--ei','fixture_height',str(row['height']),timeout=20)
             (out/f'{i+1}-launch.txt').write_text(launch)
             if 'Status: ok' not in launch or 'Error:' in launch or 'Exception' in launch:
                 raise RuntimeError('ACTIVITY_LAUNCH_FAILED: '+launch)
@@ -126,6 +127,8 @@ def run_native(rig,cg,quota,mode,bridge):
                 row.update(reason=m[1],startup_ms=int(m[2]),fps=float(m[3]),frames=int(m[4]),release_ms=int(m[5]),released=m[6]=='true',codec=m[7])
             else:row['reason']='no_result_timeout'
             (out/f'{i+1}.log').write_text(log)
+            row['decode_details']=re.findall(r'DETAIL '+re.escape(token)+r' ([^\r\n]+)',log)
+            row['packet_capacity_errors']=re.findall(r'PACKET_CAPACITY size=(\d+) capacity=(\d+)',log)
             row['stages']=re.findall(r'STAGE '+re.escape(token)+r' ([^\r\n]+)',log)
             row['input_path']='direct' if 'INPUT_PATH '+token+' direct' in log else ('array' if 'INPUT_PATH '+token+' array' in log else None)
             row['natural_consumer_release_ms']=wait_clear(rig)
@@ -133,7 +136,7 @@ def run_native(rig,cg,quota,mode,bridge):
             formats=re.findall(r'OUTPUT_FORMAT '+re.escape(token)+r' (\d+)x(\d+)',log)
             row['output_dimensions']=[list(map(int,p)) for p in formats]
             row['resolution_verified']=bool(formats) and list(map(int,formats[-1]))==[row['width'],row['height']]
-            row['pass']=row.get('reason')=='played' and 0<=row.get('startup_ms',-1)<=8000 and row.get('fps',0)>=(0.9*row['target_fps'] if RESOLUTION else 11.25) and (not RESOLUTION or row['resolution_verified']) and row.get('release_ms',99999)<=3000 and row.get('released') and max_clients==1 and row['after']==0 and row['natural_consumer_release_ms'] is not None and row['natural_consumer_release_ms']<=3000 and (mode!='ffmpeg_direct' or row['input_path']=='direct')
+            row['pass']=row.get('reason')=='played' and 0<=row.get('startup_ms',-1)<=8000 and row.get('fps',0)>=(0.9*row['target_fps'] if RESOLUTION else 11.25) and (not RESOLUTION or row['resolution_verified']) and row.get('release_ms',99999)<=3000 and row.get('released') and max_clients==1 and row['after']==0 and row['natural_consumer_release_ms'] is not None and row['natural_consumer_release_ms']<=3000 and (mode not in ('ffmpeg_direct','ffmpeg_sized','ffmpeg_pump') or row['input_path']=='direct')
             # A force stop is a recovery action, never counted as a natural release pass.
             if not row.get('released') or row['after']:
                 row['forced_recovery']=True
@@ -161,16 +164,19 @@ def aggregate(rows):
             decoders=sorted({r['codec'] for r in rr if r.get('codec')})
             groups[f'{quota}-{mode}']={'planned':planned,'attempted':sum(r.get('reason') not in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'blocked':sum(r.get('reason') in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'not_recorded':planned-len(rr),'passed':len(ok),'qualified':len(ok)==planned,'decoder_names':decoders,'direct_path_count':sum(r.get('input_path')=='direct' for r in rr),'warm_pss_delta_kib':warm[-1]-warm[0] if len(warm)>1 else None,'forced_recovery_count':sum(bool(r.get('forced_recovery')) for r in rr),'median_startup_ms_success_only':med('startup_ms'),'median_fps_success_only':med('fps'),'median_release_ms_success_only':med('release_ms'),'median_cpu_pct_one_core':med('cpu_pct_one_core'),'median_app_pss_peak_sample_kib':med('app_pss_peak_sample_kib'),'median_mediaserver_pss_peak_sample_kib':med('mediaserver_pss_peak_sample_kib'),'warm_memory_samples_kib':[r.get('pss_after_kib') for r in rr],'physical_panel':'NOT_TESTED'}
     if RESOLUTION:
-        for key,meta in sl.META.items():
-            rr=[r for r in rows if r.get('key')==key]
+        for mode in NATIVE_MODES:
+          for key,meta in sl.META.items():
+            rr=[r for r in rows if r.get('key')==key and r.get('mode')==mode]
             ok=[r for r in rr if r.get('pass')]
             def metric(k,passed_only=False):
                 v=[r[k] for r in (ok if passed_only else rr) if isinstance(r.get(k),(float,int))]
                 return statistics.median(v) if v else None
-            groups[f"{int(os.environ['NATIVE_QUOTA'])}-{meta['width']}x{meta['height']}-{meta['fps']}fps"]={
+            groups[f"{int(os.environ['NATIVE_QUOTA'])}-{mode}-{meta['width']}x{meta['height']}-{meta['fps']}fps"]={
                 **meta,'planned':NATIVE_CYCLES//len(sl.PROFILES),'recorded':len(rr),'passed':len(ok),
                 'qualified':len(ok)==NATIVE_CYCLES//len(sl.PROFILES),
                 'resolution_verified_count':sum(bool(r.get('resolution_verified')) for r in rr),
+                'decode_error_count':sum(r.get('reason')=='decode_error' for r in rr),
+                'packet_capacity_error_count':sum(bool(r.get('packet_capacity_errors')) for r in rr),
                 'median_observed_fps':metric('fps'),'median_startup_ms':metric('startup_ms',True),
                 'median_release_ms':metric('release_ms',True),'median_cpu_pct_one_core':metric('cpu_pct_one_core'),
                 'median_app_pss_peak_sample_kib':metric('app_pss_peak_sample_kib'),

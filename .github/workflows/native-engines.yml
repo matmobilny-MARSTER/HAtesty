@@ -1,25 +1,25 @@
-name: Philips API19 native engine comparison
+name: MAT FFmpeg Direct optimization (API19)
 on:
   push:
-    branches: [lab/native-engines-api19]
+    branches: [lab/ffmpeg-direct-optimization-api19]
     paths: ['.github/workflows/native-engines.yml','android/native-engines/**','scripts/native-engines-build.sh','scripts/philips.sh','native_engines_lab.py']
   workflow_dispatch:
     inputs:
       qualification:
-        description: 'Resolution sweep (50 per quota), focused endurance, or full comparison'
+        description: 'A/B/C optimization, resolution sweep, focused endurance, or full comparison'
         type: choice
-        options: [resolution, focus, full]
-        default: resolution
+        options: [optimization, resolution, focus, full]
+        default: optimization
 permissions:
   contents: read
 concurrency:
-  group: native-engines-api19
+  group: ffmpeg-direct-optimization-api19
   cancel-in-progress: false
 jobs:
   compare:
-    if: github.repository == 'matmobilny-MARSTER/HAtesty' && github.event.repository.private == false
+    if: github.repository == 'matmobilny-MARSTER/HAtesty' && github.event.repository.private == false && github.ref == 'refs/heads/lab/ffmpeg-direct-optimization-api19'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -33,7 +33,7 @@ jobs:
           SIGNAL_SWEEP: '1'
           NATIVE_ENGINES: '1'
           NATIVE_QUOTA: ${{ matrix.quota }}
-          NATIVE_QUALIFICATION: ${{ inputs.qualification || 'resolution' }}
+          NATIVE_QUALIFICATION: ${{ inputs.qualification || 'optimization' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
