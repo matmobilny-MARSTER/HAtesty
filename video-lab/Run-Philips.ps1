@@ -41,8 +41,13 @@ foreach($engine in $Engines){
  Get-FileHash $apk -Algorithm SHA256|ConvertTo-Json|Set-Content "$dir/apk-sha256.json"
  A shell am force-stop $pkg | Out-Null
  # Separate logger; never clear global logs or publish physical reports automatically.
- $logger=Start-Process -FilePath $Adb -ArgumentList @("-s",$Serial,"logcat","-v","threadtime","-T","1") -RedirectStandardOutput "$dir/logcat.txt" -RedirectStandardError "$dir/logcat-error.txt" -PassThru -NoNewWindow
+ $logger=Start-Process -FilePath $Adb -ArgumentList @("-s",$Serial,"logcat","-v","threadtime") -RedirectStandardOutput "$dir/logcat.txt" -RedirectStandardError "$dir/logcat-error.txt" -PassThru -NoNewWindow
+ $marker="MAT_HOST_RUN_"+[guid]::NewGuid().ToString("N")
  try{
+  Start-Sleep -Seconds 1
+  A shell log -t MATVID $marker | Out-Null
+  Start-Sleep -Seconds 1
+  if(!(Select-String -Path "$dir/logcat.txt" -SimpleMatch $marker -Quiet)){throw "Logcat marker not captured; inspect logcat-error.txt"}
   A shell am start -W -n "$pkg/test.halab.physical.MainActivity" --es http $origin --es rtsp $stream --ei cycles $Cycles --ei measure_ms ($MeasureSeconds*1000) --ei fps $FPS | Set-Content "$dir/start.txt"
   $limit=(Get-Date).AddSeconds(90+$Cycles*($MeasureSeconds+23)+[math]::Ceiling($Cycles/10)*20)
   $samples=0; $last=@{}
@@ -51,7 +56,9 @@ foreach($engine in $Engines){
    $st=A shell cat /proc/stat | Select-Object -First 1
    $ticks=($st.Trim() -split '\s+' | Select-Object -Skip 1 -First 8 | ForEach-Object {[long]$_} | Measure-Object -Sum).Sum
    $rows=@(PidRows $pkg)
-   $liveLog=Get-Content "$dir/logcat.txt" -Tail 400 -ErrorAction SilentlyContinue
+   $allLog=@(Get-Content "$dir/logcat.txt" -ErrorAction SilentlyContinue)
+   $markerIndex=-1;for($i=$allLog.Count-1;$i -ge 0;$i--){if($allLog[$i].Contains($marker)){$markerIndex=$i;break}}
+   $liveLog=@($allLog | Select-Object -Skip ($markerIndex+1) | Select-Object -Last 400)
    $phase=($liveLog | Select-String 'MATVID.*"event":"(opening|first_frame|closing|result|jpeg_round|done|fatal)"' | Select-Object -Last 1).Line
    $readers=$null;try{$readers=Invoke-RestMethod "$origin/status" -TimeoutSec 3}catch{}
    foreach($row in $rows){
@@ -76,12 +83,19 @@ foreach($engine in $Engines){
   Start-Sleep -Seconds 2
   if(!$logger.HasExited){Stop-Process -Id $logger.Id}
  }
- $events=@(Get-Content "$dir/logcat.txt" | Where-Object {$_ -match 'MATVID.*(\{.*\})'} | ForEach-Object {try{ $Matches[1]|ConvertFrom-Json }catch{}})
+ $allLog=@(Get-Content "$dir/logcat.txt");$markerIndex=-1;for($i=$allLog.Count-1;$i -ge 0;$i--){if($allLog[$i].Contains($marker)){$markerIndex=$i;break}}
+ $events=@($allLog | Select-Object -Skip ($markerIndex+1) | ForEach-Object {if($_ -match 'MATVID.*(\{.*\})'){try{$Matches[1]|ConvertFrom-Json}catch{}}})
  $events|ConvertTo-Json -Depth 6|Set-Content "$dir/events.json"
  $results=@($events|Where-Object {$_.event -eq "result"})
  $results|Export-Csv "$dir/cycles.csv" -NoTypeInformation
  Get-Content "$dir/logcat.txt"|Select-String -Pattern 'OMX\.|Rockchip|rkvpu|MediaCodec|mediacodec|VPU|avcodec'|Out-File -Encoding utf8 "$dir/codec-evidence.txt"
- $pass=@($results|Where-Object {$_.screen_pass -eq $true}).Count
+ $pass=@($results|Where-Object {$_.screen_pass -eq $true -and $_.release_ms -le 3000}).Count
+ $readerSamples=@();if(Test-Path "$dir/samples.csv"){$readerSamples=@(Import-Csv "$dir/samples.csv" | Where-Object {$_.readers -match '^\d+
+ [PSCustomObject]@{engine=$engine;attempted=$results.Count;requested=$Cycles;screen_pass=$pass;reader_samples=$readerSamples.Count;peak_readers=$peakReaders;hardware="REVIEW_REQUIRED";end_to_end_latency="NOT_MEASURED";complete=($results.Count -eq $Cycles -and @($events|Where-Object {$_.event -eq "done"}).Count -gt 0)}|ConvertTo-Json|Set-Content "$dir/summary.json"
+}
+Write-Host "Physical results: $OutDir (local only)"
+})}
+ $peakReaders=$null;if($readerSamples.Count){$peakReaders=($readerSamples|ForEach-Object {[int]$_.readers}|Measure-Object -Maximum).Maximum}
  [PSCustomObject]@{engine=$engine;attempted=$results.Count;requested=$Cycles;screen_pass=$pass;hardware="REVIEW_REQUIRED";end_to_end_latency="NOT_MEASURED";complete=($results.Count -eq $Cycles -and @($events|Where-Object {$_.event -eq "done"}).Count -gt 0)}|ConvertTo-Json|Set-Content "$dir/summary.json"
 }
 Write-Host "Physical results: $OutDir (local only)"
