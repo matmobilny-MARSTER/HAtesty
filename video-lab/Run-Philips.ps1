@@ -1,7 +1,7 @@
 param(
  [Parameter(Mandatory=$true)][string]$HostIP,
  [string]$Adb="adb.exe",
- [string]$Serial="AU1A1917000419",
+ [Parameter(Mandatory=$true)][string]$Serial,
  [Parameter(Mandatory=$true)][string]$ApkDir,
  [ValidateSet("platform","vlc","ffmpeg")][string[]]$Engines=@("platform","vlc","ffmpeg"),
  [ValidateRange(1,100)][int]$Cycles=100,
