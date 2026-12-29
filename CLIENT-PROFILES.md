@@ -1,0 +1,15 @@
+# Multi-client camera lab — evidence contract
+This branch adds an independent GitHub Actions workflow to HAtesty. No production, Oracle, self-hosted runner, secrets, physical video or LAN access. Public standard ubuntu-24.04 runners only. The existing main API19/GeckoView test remains unchanged and is separate evidence.
+
+| Profile | Actual client in this workflow | Live synthetic stream |
+|---|---|---|
+| Philips | desktop Chromium proxy, 1280x800; **not** RK3188, Android 4.4.4 or GeckoView | 640x360 / 15 FPS / nominal 512k |
+| Android phone | mobile Chromium viewport, touch emulation; **not** Android OS or hardware decoder | 1280x720 / 20 FPS / nominal 1500k |
+| Computer | headless Linux Chromium, 1920x1080 viewport | 2560x1440 / 25 FPS / nominal 4000k |
+
+For each profile: same-resolution H.264 and H.265 source, native RTSP packet copy through MediaMTX/go2rtc, WebRTC and MSE explicitly selected, two randomized repetitions per combination and network. No transcoding fallback. The H.264 fixture is Baseline; H.265 encoder preset/rate control differ, so use ffprobe observed bitrate and do not infer equal visual quality.
+Network profiles are deliberate synthetic assumptions (not measurements of Wi-Fi, LTE or 5G). Linux netem affects the actual browser traffic to the selected API/RTC/JPEG localhost ports in both directions, with a shared rate. It does not reproduce mobile radio, NAT, VPN, WAN routes or TURN. Reference LAN has a 100 Mbps cap and no added delay/loss. Result JSON distinguishes actual CI measurements from these device/network models.
+Only JPEG requests every 15 seconds (three rounds, five cameras) while the grid is visible; no video element, iframe or go2rtc live consumer. Camera publishers are synthetic continuous sources; clients only receive JPEG in the grid. Opening one live view pauses JPEG polling. A pass requires one consumer during live and zero after closing; no automatic method substitution.
+Metrics: startup to first decoded/reported frame, achieved FPS, dropped frames, closure, actual codec/transport where exposed, Chrome CPU as percentage of one core (lower bound when processes exit), peak summed RSS/PSS, relay CPU/RSS, netem bidirectional bytes including control probes, JPEG HTTP payload, MSE WebSocket binary bytes and WebRTC inbound video bytes. Actual glass-to-glass delay is not measured; WebRTC jitter/buffer statistics are recorded where exposed. H.265 unsupported or failure to play is recorded rather than interpreted as a zero-cost pass. Capability failure is not a harness error. 
+Qualification is deliberately only a lab gate: all 32 cases per profile completed without harness errors, JPEG rule passed, at least one baseline H.264 playback passed; inspect individual results before selecting a candidate. Physical Philips, phone and computer tests remain required, especially hardware decoding/Android and remote access.
+Run outputs: per-profile artifacts contain profiles.json, logs, fixture ffprobe metadata, network models, runner metadata and tool hashes. 7-day retention. No automatic production changes.
