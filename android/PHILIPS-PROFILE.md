@@ -1,0 +1,3 @@
+# Philips proxy profile
+
+Synthetic public tests only. Target: Philips 10BDL3051T/00, Android 4.4.4/API 19, RK3188 ARMv7 Cortex-A9 quad-core, 1 GiB RAM, 1280x800. Runner emulator is x86 with software GPU; no hardware decoder or ARM timing equivalence. CPU quota 200% and 100% is aggregate CPU bandwidth over the emulator process tree (2 and 1 host core equivalents), not a measured RK3188 clock. Calibrate against physical panel measurements before selecting an engine. WebView MP4 and native VideoView MP4 test playback compatibility only, not RTSP, WebRTC or MSE live. Private production APK and real HA are excluded from public CI; ARMv7 APK is not assumed to run on x86. Host and guest samples are kept separately.
