@@ -49,6 +49,15 @@ FIX=$!
 for i in $(seq 1 20); do if curl -fsS http://127.0.0.1:8767/health; then break; fi; sleep 1; done
 curl -fsS http://127.0.0.1:8767/health
 CG="/sys/fs/cgroup$(systemctl show "$UNIT" -p ControlGroup --value)"
+if ! command -v ffmpeg >/dev/null; then sudo apt-get update -qq; sudo apt-get install -y --no-install-recommends ffmpeg; fi
+mkdir -p .lab-tools
+ln -sf "$(command -v ffmpeg)" .lab-tools/ffmpeg
+ln -sf "$(command -v ffprobe)" .lab-tools/ffprobe
+curl -fsSL --retry 2 --max-time 120 https://github.com/AlexxIT/go2rtc/releases/download/v1.11.0/go2rtc_linux_amd64 -o .lab-tools/go2rtc
+chmod +x .lab-tools/go2rtc
+curl -fsSL --retry 2 --max-time 120 https://github.com/bluenviron/mediamtx/releases/download/v1.11.3/mediamtx_v1.11.3_linux_amd64.tar.gz -o .lab-tools/mediamtx.tar.gz
+tar -xzf .lab-tools/mediamtx.tar.gz -C .lab-tools mediamtx
+sha256sum .lab-tools/go2rtc .lab-tools/mediamtx >results/integrated-live-tools-sha256.txt
 status=0
 for quota in 200 100; do
   sudo systemctl set-property --runtime "$UNIT" CPUQuota="$quota%"
@@ -57,7 +66,9 @@ for quota in 200 100; do
   order=(gecko webview lite views canvas hybrid)
   if [[ "$quota" == 100 ]]; then order=(hybrid canvas views lite webview gecko); fi
   python3 measure.py --kind X86_API19_PROXY --serial emulator-5554 --base http://10.0.2.2:8767 --apks results/apks --out "results/quota-$quota" --quota "$quota" --cgroup "$CG" --modes "${order[@]}" || status=1
+  python3 integrated_measure.py --out "results/integrated-$quota" --quota "$quota" --cgroup "$CG" || status=1
 done
 exit "$status"
+
 
 

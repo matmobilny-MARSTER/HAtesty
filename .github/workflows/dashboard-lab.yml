@@ -12,9 +12,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   compare:
-    if: github.event.repository.private == false && github.ref == 'refs/heads/lab/dashboard-renderers-api19'
+    if: github.repository == 'matmobilny-MARSTER/HAtesty' && github.event.repository.private == false && github.ref == 'refs/heads/lab/dashboard-renderers-api19'
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,3 +38,4 @@ jobs:
             dashboard-lab/results/
             !dashboard-lab/results/apks/
           retention-days: 7
+

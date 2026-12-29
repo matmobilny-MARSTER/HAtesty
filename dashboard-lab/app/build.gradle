@@ -18,6 +18,7 @@ android {
    views { dimension 'renderer'; applicationIdSuffix '.views' }
    canvas { dimension 'renderer'; applicationIdSuffix '.canvas' }
    hybrid { dimension 'renderer'; applicationIdSuffix '.hybrid' }
+   integrated { dimension 'renderer'; applicationIdSuffix '.integrated'; ndk { abiFilters 'armeabi-v7a', 'x86' } }
  }
  compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
 }
@@ -25,4 +26,5 @@ dependencies {
  geckoImplementation('org.mozilla.geckoview:geckoview:118.0.20231009140911') { exclude module: 'snakeyaml' }
  geckoImplementation 'org.yaml:snakeyaml:1.26:android'
 }
+
 
