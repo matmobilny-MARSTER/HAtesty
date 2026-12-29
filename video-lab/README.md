@@ -8,7 +8,7 @@ Isolated from production, package IDs test.halab.physical.*. No Oracle, self-hos
 - Direct MediaCodec is exercised by ffmpeg flavor. Existing browser/Gecko experiments remain in existing lab and are not represented as native acceleration measurements.
 
 ## Windows physical workflow
-1. Download build artifacts from Actions (unzip each APK artifact into one directory), install Python 3, FFmpeg and MediaMTX 1.12.x from their official sources. Use trusted software; all fixtures are synthetic. Permit inbound TCP only on private LAN for ports 8554 and 8766. No port forward, cloud connection, admin credentials or root on Philips. Keep panel and laptop in same LAN; connect USB ADB.
+1. Download build artifacts from Actions (unzip each APK artifact into one directory), install Python 3, FFmpeg and MediaMTX 1.11.3 from their official sources. Use trusted software; all fixtures are synthetic. Permit inbound TCP only on private LAN for ports 8554 and 8766. No port forward, cloud connection, admin credentials or root on Philips. Keep panel and laptop in same LAN; connect USB ADB.
 2. Run generator on laptop in one PowerShell window:
 ```powershell
 python generator.py --bind 192.168.137.1 --ffmpeg C:\tools\ffmpeg.exe --mediamtx C:\tools\mediamtx.exe --size 640x360 --fps 15 --bitrate 512k
@@ -25,4 +25,6 @@ Default serial is the lab Philips; override with -Serial. API19, armeabi-v7a and
 8. Suggested qualification (not a measured result): 100/100 cycles, >=75% source FPS and >=8 FPS proxy, no crash, no persistent reader when grid, no more than one live reader, release <=3s and stable PSS after warmup. Require actual VPU evidence and physical optical latency before production selection; current script reports screen pass only and preserves raw observations for review.
 
 ## Build/licensing
-Gradle debug build, min API19, VLC/FFmpeg ABI limited to armeabi-v7a. FFmpeg built shared with GPL/nonfree disabled; exact source archive + config + JNI source retained, no production distribution. LibVLC published AAR is LGPL-2.1 per Maven metadata; verify actual corresponding VideoLAN native sources and notices before redistributing APK beyond private testing. The CI does not download user camera data and does not run physical tests. Existing production APK and HA unchanged.
+Gradle debug build, min API19, VLC/FFmpeg ABI limited to armeabi-v7a. FFmpeg built shared with GPL/nonfree disabled; exact source archive + config + JNI source retained, no production distribution. LibVLC published AAR is LGPL-2.1 per Maven metadata; verify actual corresponding VideoLAN native sources and notices before redistributing APK beyond private testing. For automated encode-to-framebuffer latency bounds, restart generator with --clock, use Run-Philips.ps1 -Cycles 1 -MeasureSeconds 60 -Engines platform (or vlc/ffmpeg), then run Measure-Latency.ps1 while a live stream is visible. Tesseract and FFmpeg must be on PATH (or pass paths). It brackets screencap with the same laptop's UTC clock and OCRs the displayed source timecode. Check every screenshot/crop; false OCR, a black hardware overlay, or no video produce invalid samples. This measures encode-clock-to-framebuffer, not optical glass-to-glass latency; keep it separate from CPU/FPS qualification.
+
+The CI does not download user camera data and does not run physical tests. Existing production APK and HA unchanged.
