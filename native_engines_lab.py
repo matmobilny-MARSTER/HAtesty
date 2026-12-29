@@ -8,7 +8,7 @@ import signal_lab as sl
 from adaptive_lab import Cache
 from lab import OUT, FF
 assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('GITHUB_REPOSITORY')=='matmobilny-MARSTER/HAtesty'
-# Five identical-format cameras; rotate IDs for all engines. 10 cycles/engine/quota, 100 across two independent matrix jobs.
+# Five identical-format cameras; rotate IDs for all engines. 10 cycles/engine/quota, 120 across two independent matrix jobs.
 sl.PROFILES=[(f'cam{i}',640,360,15,'512k','baseline') for i in range(5)]
 sl.META={p[0]:dict(width=p[1],height=p[2],fps=p[3],bitrate=p[4],h264=p[5]) for p in sl.PROFILES}
 sl.SCHEDULE=[dict(key=f'cam{i%5}',mode=m,fps=15,rep=i//5+1) for i in range(10) for m in ('mse','webrtc')]
@@ -75,7 +75,7 @@ def run_native(rig,cg,quota,mode,bridge):
         try:
             if not guest_ready():raise RuntimeError('GUEST_SYSTEM_UNAVAILABLE')
             if not installed:raise RuntimeError('APK build/install unavailable')
-            if mode=='ffmpeg' and (not (OUT/'native-build/codec-abi.txt').exists() or 'lib/x86/libhalabdemux.so' not in (OUT/'native-build/codec-abi.txt').read_text()):
+            if mode in ('ffmpeg','ffmpeg_direct') and (not (OUT/'native-build/codec-abi.txt').exists() or 'lib/x86/libhalabdemux.so' not in (OUT/'native-build/codec-abi.txt').read_text()):
                 row['reason']='BUILD_BLOCKED_MISSING_JNI';rows.append(row);sl.write_json(out/'cycles.json',rows);print('ENGINE',json.dumps(row),flush=True);continue
             wait_clear(rig)
             row['before']=sl.consumers(rig)
@@ -105,9 +105,10 @@ def run_native(rig,cg,quota,mode,bridge):
                 row.update(reason=m[1],startup_ms=int(m[2]),fps=float(m[3]),frames=int(m[4]),release_ms=int(m[5]),released=m[6]=='true',codec=m[7])
             else:row['reason']='no_result_timeout'
             (out/f'{i+1}.log').write_text(log)
+            row['input_path']='direct' if 'INPUT_PATH '+token+' direct' in log else ('array' if 'INPUT_PATH '+token+' array' in log else None)
             row['natural_consumer_release_ms']=wait_clear(rig)
             row['after']=sl.consumers(rig);row['pss_after_kib']=pss(pkg)
-            row['pass']=row.get('reason')=='played' and 0<=row.get('startup_ms',-1)<=8000 and row.get('fps',0)>=11.25 and row.get('release_ms',99999)<=3000 and row.get('released') and max_clients==1 and row['after']==0
+            row['pass']=row.get('reason')=='played' and 0<=row.get('startup_ms',-1)<=8000 and row.get('fps',0)>=11.25 and row.get('release_ms',99999)<=3000 and row.get('released') and max_clients==1 and row['after']==0 and (mode!='ffmpeg_direct' or row['input_path']=='direct')
             # A force stop is a recovery action, never counted as a natural release pass.
             if not row.get('released') or row['after']:
                 row['forced_recovery']=True
@@ -124,13 +125,13 @@ def run_native(rig,cg,quota,mode,bridge):
 def aggregate(rows):
     groups={}
     for quota in (int(os.environ['NATIVE_QUOTA']),):
-        for mode in ('mse','webrtc','vlc','mediacodec','ffmpeg'):
+        for mode in ('mse','webrtc','vlc','mediacodec','ffmpeg','ffmpeg_direct'):
             rr=[r for r in rows if r.get('quota_pct')==quota and r.get('mode')==mode]
             ok=[r for r in rr if r.get('pass')]
             def med(key):
                 v=[r[key] for r in ok if isinstance(r.get(key),(int,float))]
                 return statistics.median(v) if v else None
-            groups[f'{quota}-{mode}']={'planned':10,'attempted':sum(r.get('reason') not in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'blocked':sum(r.get('reason') in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'not_recorded':10-len(rr),'passed':len(ok),'median_startup_ms_success_only':med('startup_ms'),'median_fps_success_only':med('fps'),'median_release_ms_success_only':med('release_ms'),'median_cpu_pct_one_core':med('cpu_pct_one_core'),'median_app_pss_peak_sample_kib':med('app_pss_peak_sample_kib'),'median_mediaserver_pss_peak_sample_kib':med('mediaserver_pss_peak_sample_kib'),'warm_memory_samples_kib':[r.get('pss_after_kib') for r in rr],'physical_panel':'NOT_TESTED'}
+            groups[f'{quota}-{mode}']={'planned':10,'attempted':sum(r.get('reason') not in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'blocked':sum(r.get('reason') in ('BUILD_BLOCKED_MISSING_JNI','LAB_INFRASTRUCTURE_ERROR','HARNESS_ERROR') for r in rr),'not_recorded':10-len(rr),'passed':len(ok),'qualified':len(ok)==10,'median_startup_ms_success_only':med('startup_ms'),'median_fps_success_only':med('fps'),'median_release_ms_success_only':med('release_ms'),'median_cpu_pct_one_core':med('cpu_pct_one_core'),'median_app_pss_peak_sample_kib':med('app_pss_peak_sample_kib'),'median_mediaserver_pss_peak_sample_kib':med('mediaserver_pss_peak_sample_kib'),'warm_memory_samples_kib':[r.get('pss_after_kib') for r in rr],'physical_panel':'NOT_TESTED'}
     return groups
 def main():
     cg=Path(os.environ['PHILIPS_CGROUP']);rig=sl.SignalRig();cache=lab=bridge=None;rows=[]
@@ -144,7 +145,7 @@ def main():
             sp.run(['sudo','systemctl','set-property','--runtime',os.environ['PHILIPS_UNIT'],f'CPUQuota={quota}%'],check=True)
             q,period=(cg/'cpu.max').read_text().split();assert q!='max' and int(q)*100//int(period)==quota
             (OUT/'native-cpu.max').write_text((cg/'cpu.max').read_text())
-            for mode in ('ffmpeg','vlc','mediacodec'):
+            for mode in ('ffmpeg','ffmpeg_direct','vlc','mediacodec'):
                 rows.extend(run_native(rig,cg,quota,mode,bridge))
                 sl.write_json(OUT/'engine-cycles.json',rows)
                 sl.write_json(OUT/'engine-summary.json',aggregate(rows))
@@ -163,11 +164,12 @@ def main():
             sl.write_json(OUT/'engine-cycles.json',rows)
             sl.write_json(OUT/'engine-summary.json',aggregate(rows))
         summary=aggregate(rows);print('ENGINE_SUMMARY',json.dumps(summary),flush=True)
-        return 0 if len(rows)==50 and all(r.get('pass') for r in rows) else 1
+        return 0 if len(rows)==60 and all(r.get('pass') for r in rows) else 1
     finally:
         if bridge:bridge.close()
         if lab:lab.close()
         if cache:cache.close()
         rig.close()
 if __name__=='__main__':sys.exit(main())
+
 

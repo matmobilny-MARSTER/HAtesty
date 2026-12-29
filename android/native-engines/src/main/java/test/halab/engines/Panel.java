@@ -20,6 +20,9 @@ public class Panel extends Activity {
     private Surface surface; private Engine engine; private Thread worker;
     private static native long openRtsp(String url);
     private static native byte[] readRtsp(long ctx);
+    private static native int readRtspInto(long ctx,ByteBuffer buffer);
+    private static native int widthRtsp(long ctx);
+    private static native int heightRtsp(long ctx);
     private static native byte[] configRtsp(long ctx);
     private static native long ptsRtsp(long ctx);
     private static native void closeRtsp(long ctx);
@@ -50,10 +53,13 @@ public class Panel extends Activity {
         MediaCodec codec=null;MediaExtractor extractor=null;long ctx=0;
         try{
             MediaFormat fmt;
-            if("ffmpeg".equals(mode)){
+            boolean direct="ffmpeg_direct".equals(mode);
+            if("ffmpeg".equals(mode)||direct){
                 System.loadLibrary("halabdemux");
                 ctx=openRtsp(url);if(ctx==0)throw new IllegalStateException("RTSP open failed");
-                fmt=MediaFormat.createVideoFormat("video/avc",640,360);
+                int width=direct?widthRtsp(ctx):640,height=direct?heightRtsp(ctx):360;
+                if(width<=0||height<=0){width=640;height=360;Log.i("HALABENG","STAGE "+token+" dimensions_from_lab_profile");}
+                fmt=MediaFormat.createVideoFormat("video/avc",width,height);
                 byte[] csd=configRtsp(ctx);
                 if(csd!=null && csd.length>0)fmt.setByteBuffer("csd-0",ByteBuffer.wrap(csd));
             }else{
@@ -65,19 +71,26 @@ public class Panel extends Activity {
             Log.i("HALABENG","STAGE "+token+" codec_create");codec=MediaCodec.createDecoderByType("video/avc");name=codec.getName();
             codec.configure(fmt,surface,null,0);codec.start();Log.i("HALABENG","STAGE "+token+" codec_started "+name);
             ByteBuffer[] input=codec.getInputBuffers(); MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
-            boolean eos=false;
+            boolean eos=false;long eosAt=0;boolean inputPathLogged=false;
             while(!stop){
-                int index=codec.dequeueInputBuffer(10000);
+                int index=eos?-1:codec.dequeueInputBuffer(10000);
                 if(index>=0&&!eos){
                     ByteBuffer buf=input[index];buf.clear();int len;long pts;
-                    if(ctx!=0){byte[] data=readRtsp(ctx);len=data==null?-1:data.length;pts=ptsRtsp(ctx);if(len>=0)buf.put(data);}
+                    if(ctx!=0){
+                        if(!inputPathLogged){Log.i("HALABENG","INPUT_PATH "+token+" "+(direct&&buf.isDirect()?"direct":"array"));inputPathLogged=true;}
+                        if(direct&&buf.isDirect()){
+                            len=readRtspInto(ctx,buf);
+                            if(len==-2||len==-3)throw new IllegalStateException("direct input buffer failed "+len);
+                        }else {byte[] data=readRtsp(ctx);len=data==null?-1:data.length;if(len>=0){if(len>buf.remaining())throw new IllegalStateException("input packet exceeds codec buffer");buf.put(data);}}
+                        pts=ptsRtsp(ctx);
+                    }
                     else {len=extractor.readSampleData(buf,0);pts=extractor.getSampleTime();if(len>=0)extractor.advance();}
-                    if(len<0){eos=true;codec.queueInputBuffer(index,0,0,0,MediaCodec.BUFFER_FLAG_END_OF_STREAM);}
+                    if(len<0){eos=true;eosAt=SystemClock.elapsedRealtime();codec.queueInputBuffer(index,0,0,0,MediaCodec.BUFFER_FLAG_END_OF_STREAM);}
                     else codec.queueInputBuffer(index,0,len,Math.max(0,pts),0);
                 }
                 int out=codec.dequeueOutputBuffer(info,10000);
                 if(out>=0){codec.releaseOutputBuffer(out,info.size>0);if((info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0)break;}
-                if(eos&&out<0)break;
+                if(eos&&out<0&&(!direct||SystemClock.elapsedRealtime()-eosAt>500))break;
             }
         }catch(Throwable e){Log.e("HALABENG","decode",e);h.post(()->done("decode_error"));}
         finally{
@@ -104,3 +117,4 @@ public class Panel extends Activity {
     }
     @Override public void onDestroy(){stop=true;h.removeCallbacksAndMessages(null);super.onDestroy();}
 }
+
