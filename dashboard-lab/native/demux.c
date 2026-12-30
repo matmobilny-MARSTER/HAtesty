@@ -5,6 +5,7 @@
 #include <libavformat/avformat.h>
 #include <libavcodec/bsf.h>
 #include <libavutil/time.h>
+#include <libavutil/cpu.h>
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
 #include <android/native_window_jni.h>
@@ -64,7 +65,7 @@ JNIEXPORT jint JNICALL FN(readRtspInto)(JNIEnv *e,jclass c,jlong p,jobject buffe
     if(!dst||cap<=0)return -3;
     if(next_packet(x)<0)return -1;
     int size=x->pkt->size;
-    if(size<=0||size>cap){av_packet_unref(x->pkt);return -2;}
+    if(size<=0||size>cap){__android_log_print(ANDROID_LOG_ERROR,"MATLIVE","PACKET_CAPACITY size=%d capacity=%lld",size,(long long)cap);av_packet_unref(x->pkt);return -2;}
     memcpy(dst,x->pkt->data,size);
     av_packet_unref(x->pkt);return size;
 }
@@ -102,6 +103,11 @@ JNIEXPORT jlong JNICALL FN(openCpu)(JNIEnv *e,jclass c,jstring url,jobject surfa
     if(avcodec_parameters_to_context(x->decoder,x->input->bsf->par_out)<0)goto fail;
     x->decoder->thread_count=2;x->decoder->thread_type=FF_THREAD_SLICE;
     if(avcodec_open2(x->decoder,dec,NULL)<0)goto fail;
+#if defined(__arm__)
+    __android_log_print(ANDROID_LOG_INFO,"MATLIVE","CPU_RUNTIME armv7 neon=%d",(av_get_cpu_flags() & AV_CPU_FLAG_NEON)!=0);
+#else
+    __android_log_print(ANDROID_LOG_INFO,"MATLIVE","CPU_RUNTIME x86 proxy; ARM NEON NOT_TESTED");
+#endif
     return (jlong)(intptr_t)x;
 fail:__android_log_print(ANDROID_LOG_ERROR,"MATLIVE","native CPU open failed");cpu_destroy(x);return 0;
 }

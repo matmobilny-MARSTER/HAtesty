@@ -24,6 +24,7 @@ final class LivePlayer  {
     private volatile Phase active;
     private final Handler ui=new Handler();
     private final String url,cpuUrl,token,test;
+    private final int fixtureWidth,fixtureHeight;
     private final Finished finished;
     private final long opened=SystemClock.elapsedRealtime();
     private volatile boolean stop,started;
@@ -45,8 +46,9 @@ final class LivePlayer  {
     private static native int stepCpu(long ctx);
     private static native void closeCpu(long ctx);
 
-    LivePlayer(Context context,String url,String cpuUrl,String token,String test,Finished finished){
+    LivePlayer(Context context,String url,String cpuUrl,String token,String test,int fixtureWidth,int fixtureHeight,Finished finished){
         this.url=url;this.cpuUrl=cpuUrl;this.token=token;this.test=test==null?"normal":test;this.finished=finished;
+        this.fixtureWidth=fixtureWidth;this.fixtureHeight=fixtureHeight;
         view=new FrameLayout(context);
     }
     void start(){
@@ -149,14 +151,26 @@ final class LivePlayer  {
             if(stop)return;
             ctx=openRtsp(url);if(ctx==0)throw new IllegalStateException("rtsp_open");
             if(stop)return;
-            int w=widthRtsp(ctx),h=heightRtsp(ctx);if(w<=0||h<=0){w=640;h=360;}
+            int w=widthRtsp(ctx),h=heightRtsp(ctx);
+            // Only explicit synthetic fixture dimensions may substitute absent RTSP metadata.
+            if(w<=0||h<=0){
+                if(!proxyMediaCodec()||fixtureWidth<=0||fixtureHeight<=0)
+                    throw new IllegalStateException("unknown_stream_dimensions");
+                w=fixtureWidth;h=fixtureHeight;
+                Log.i("MATLIVE","DIMENSIONS_FROM_FIXTURE "+token+" "+w+"x"+h);
+            }
+            if(w>1920||h>1080)throw new IllegalStateException("unqualified_stream_dimensions");
+            int requested=w*h<=640*360?262144:w*h<=1280*720?524288:1048576;
             MediaFormat f=MediaFormat.createVideoFormat("video/avc",w,h);
+            f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE,requested);
+            Log.i("MATLIVE","INPUT_SIZE "+token+" width="+w+" height="+h+" requested="+requested);
             byte[] csd=configRtsp(ctx);if(csd!=null&&csd.length>0)f.setByteBuffer("csd-0",ByteBuffer.wrap(csd));
             codec=name!=null?MediaCodec.createByCodecName(name):MediaCodec.createDecoderByType("video/avc");
             begin("MEDIACODEC",codec.getName());
             Surface surface=acquire(phase);if(surface==null)return;
             codec.configure(f,surface,null,0);codec.start();codecStarted=true;
             ByteBuffer[] inputs=codec.getInputBuffers();MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
+            boolean capacityLogged=false;
             while(!stop){
                 if(firstAttempt&&phaseFrames>=3&&("fault_hw".equals(test)||"recover".equals(test)||"fault_cpu".equals(test)))throw new IllegalStateException("injected_mediacodec_fault");
                 watchdog();
@@ -164,13 +178,21 @@ final class LivePlayer  {
                 if(index>=0){
                     ByteBuffer buf=inputs[index];buf.clear();
                     if(!buf.isDirect())throw new IllegalStateException("direct_buffer");
+                    if(!capacityLogged){Log.i("MATLIVE","INPUT_CAPACITY "+token+" actual="+buf.capacity());capacityLogged=true;}
                     int len=readRtspInto(ctx,buf);
-                    if(len<=0){if(stop)break;throw new IllegalStateException("packet_read_"+len);}
+                    if(len<=0){if(stop)break;throw new IllegalStateException("packet_read_"+len+" capacity="+buf.capacity());}
                     direct=true;
                     codec.queueInputBuffer(index,0,len,Math.max(0,ptsRtsp(ctx)),0);
                 }
                 int out=codec.dequeueOutputBuffer(info,10000);
                 if(out>=0){boolean render=info.size>0;codec.releaseOutputBuffer(out,render);if(render)armed=true;}
+                else if(out==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){
+                    MediaFormat output=codec.getOutputFormat();
+                    int ow=output.getInteger(MediaFormat.KEY_WIDTH),oh=output.getInteger(MediaFormat.KEY_HEIGHT);
+                    if(output.containsKey("crop-left")&&output.containsKey("crop-right"))ow=output.getInteger("crop-right")-output.getInteger("crop-left")+1;
+                    if(output.containsKey("crop-top")&&output.containsKey("crop-bottom"))oh=output.getInteger("crop-bottom")-output.getInteger("crop-top")+1;
+                    Log.i("MATLIVE","OUTPUT_SIZE "+token+" width="+ow+" height="+oh);
+                }
             }
         }finally{
             armed=false;

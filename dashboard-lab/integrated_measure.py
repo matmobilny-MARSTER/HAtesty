@@ -11,7 +11,10 @@ def main():
  p=argparse.ArgumentParser()
  p.add_argument("--out",required=True);p.add_argument("--cgroup",required=True);p.add_argument("--quota",type=int,required=True);p.add_argument("--cycles",type=int,default=10)
  p.add_argument("--scenario",choices=("mediacodec","cpu","fault_hw","recover","fault_cpu","normal"),default="mediacodec")
+ p.add_argument("--profile",choices=("360p15","720p15","720p25","1080p15","1080p25"),default="360p15")
  a=p.parse_args();out=Path(a.out);out.mkdir(parents=True,exist_ok=True)
+ w,h,target_fps,bitrate={"360p15":(640,360,15,"512k"),"720p15":(1280,720,15,"1500k"),"720p25":(1280,720,25,"2500k"),"1080p15":(1920,1080,15,"3000k"),"1080p25":(1920,1080,25,"4500k")}[a.profile]
+ requested=262144 if w*h<=640*360 else 524288 if w*h<=1280*720 else 1048576
  def adb(*args,timeout=20):
   return sp.run(["adb","-s","emulator-5554",*map(str,args)],capture_output=True,text=True,check=True,timeout=timeout).stdout.replace("\r","")
  def tap(x,y):adb("shell","input","touchscreen","tap",x,y)
@@ -51,7 +54,7 @@ def main():
  origin=relay=None;pubs=[];rows=[];run="integrated-"+uuid.uuid4().hex[:12]
  try:
   origin=mediamtx()
-  sample=fixture("integrated_h264",640,360,15,"libx264","512k","baseline")
+  sample=fixture("integrated_h264_"+a.profile,w,h,target_fps,"libx264",bitrate,"baseline")
   urls={f"cam{i}":f"rtsp://127.0.0.1:{origin[1]}/cam{i}" for i in range(5)}
   for key,url in urls.items():
    f=open(out/(key+".log"),"w")
@@ -63,7 +66,7 @@ def main():
   adb("shell","am","force-stop",PKG)
   assert "Success" in adb("install","-r","results/apks/dashboard-integrated.apk",timeout=120)
   adb("logcat","-c")
-  launch=adb("shell","am","start","-W","-n",PKG+"/test.halab.dashboard.Panel","--es","base","http://10.0.2.2:8767","--es","run",run,"--es","rtsp",f"rtsp://10.0.2.2:{relay[1]}","--es","decoder_test",a.scenario)
+  launch=adb("shell","am","start","-W","-n",PKG+"/test.halab.dashboard.Panel","--es","base","http://10.0.2.2:8767","--es","run",run,"--es","rtsp",f"rtsp://10.0.2.2:{relay[1]}","--es","decoder_test",a.scenario,"--ei","fixture_width",w,"--ei","fixture_height",h)
   (out/"launch.txt").write_text(launch);assert "Status: ok" in launch
   if not wait(lambda:jpeg_rounds()>=1,25):raise RuntimeError("initial grid missing")
   time.sleep(3)
@@ -78,6 +81,18 @@ def main():
   n=jpeg_rounds();baseline=pss(PKG)
   idle_ok=consumer_count()==0 and bool(wait(lambda:jpeg_rounds()>n,20)) and consumer_count()==0
   if not idle_ok:raise RuntimeError("idle JPEG gate failed")
+  def sized_evidence(L,token,row,expected_phases):
+   t=re.escape(token)
+   sizes=re.findall(r"INPUT_SIZE "+t+r" width=(\d+) height=(\d+) requested=(\d+)",L)
+   caps=re.findall(r"INPUT_CAPACITY "+t+r" actual=(\d+)",L)
+   outputs=re.findall(r"OUTPUT_SIZE "+t+r" width=(\d+) height=(\d+)",L)
+   sizes=[list(map(int,x)) for x in sizes];caps=list(map(int,caps));outputs=[list(map(int,x)) for x in outputs]
+   row.update(input_sizes=sizes,input_capacities=caps,output_sizes=outputs)
+   # When Rockchip is absent, normal mode never opens MediaCodec. CPU-only uses no MediaCodec buffers.
+   row["sized_ok"]=(len(sizes)==expected_phases and all(x==[w,h,requested] for x in sizes)
+     and len(caps)==expected_phases and all(x>0 for x in caps)
+     and (len(outputs)>=expected_phases if expected_phases else not outputs) and all(x==[w,h] for x in outputs))
+   return row["sized_ok"]
   def fault_cycle(i,camera,token,row):
    scenario=a.scenario
    expected={"cpu":["CPU"],"normal":["CPU"],"fault_hw":["MEDIACODEC","CPU"],"recover":["MEDIACODEC","CPU","MEDIACODEC"],"fault_cpu":["MEDIACODEC","CPU"]}[scenario]
@@ -161,7 +176,7 @@ def main():
    row["consumer_cleared"]=bool(wait(lambda:consumer_count()==0,5))
    row["jpeg_resumed"]=bool(wait(lambda:jpeg_rounds()>jpeg_before,10))
    row["after"]=consumer_count();row["post_close_pss_kib"]=pss(PKG);row["grid_touch_ms"]=toggle()
-   row["pass"]=all([reached,actual==expected,surfaces_ok,[(x[0],x[1]) for x in switches]==expected_switches,order_ok,
+   row["pass"]=all([sized_evidence(L,token,row,expected.count("MEDIACODEC")),reached,actual==expected,surfaces_ok,[(x[0],x[1]) for x in switches]==expected_switches,order_ok,
     row["cpu_posted"],row["clean"],all(x[1]=="true" for x in releases),row["selected_only"],
     (row["max_consumers"]<=1 if scenario=="fault_cpu" else row["max_consumers"]==1),row["consumer_cleared"],row["after"]==0,row["grid_returned"],row["jpeg_resumed"],
     row["grid_touch_ms"] is not None,row["startup_ms"] is not None,
@@ -171,7 +186,7 @@ def main():
    return row
   for i in range(1,a.cycles+1):
    camera=(i-1)%5;token=f"?run={run} cycle={i}"
-   row={"cycle":i,"camera":camera,"quota_pct":a.quota,"scope":"X86_API19_PROXY","pass":False,"before":consumer_count(),"idle_pss_kib":pss(PKG)}
+   row={"cycle":i,"camera":camera,"quota_pct":a.quota,"scope":"X86_API19_PROXY","profile":a.profile,"width":w,"height":h,"target_fps":target_fps,"pass":False,"before":consumer_count(),"idle_pss_kib":pss(PKG)}
    if a.scenario!="mediacodec":
     try:
      if row["before"]!=0:raise RuntimeError("prior live consumer")
@@ -215,7 +230,7 @@ def main():
     row["jpeg_resumed"]=bool(wait(lambda:jpeg_rounds()>jpeg_before,8))
     row["after"]=consumer_count();row["post_close_pss_kib"]=pss(PKG)
     row["grid_touch_ms"]=toggle()
-    row["pass"]=all([row["reason"]=="closed",row["direct"],row["clean"],row["selected_only"],row["max_consumers"]==1,row["consumer_cleared"],row["after"]==0,row["grid_returned"],row["jpeg_resumed"],row["live_touch_ms"] is not None,row["grid_touch_ms"] is not None,row["live_app_pss_peak_kib"] is not None,row["fps"]>=11.25,0<=row["release_ms"]<=3000,row["startup_ms"]<=8000])
+    row["pass"]=all([sized_evidence(log(),token,row,1),row["reason"]=="closed",row["direct"],row["clean"],row["selected_only"],row["max_consumers"]==1,row["consumer_cleared"],row["after"]==0,row["grid_returned"],row["jpeg_resumed"],row["live_touch_ms"] is not None,row["grid_touch_ms"] is not None,row["live_app_pss_peak_kib"] is not None,row["fps"]>=0.9*target_fps,0<=row["release_ms"]<=3000,row["startup_ms"]<=8000])
    except Exception as e:
     row["error"]=str(e)
    rows.append(row);print("INTEGRATED_CYCLE",json.dumps(row),flush=True);(out/"cycles.json").write_text(json.dumps(rows,indent=2))
@@ -227,7 +242,7 @@ def main():
   def med(k):
    v=[r[k] for r in good if isinstance(r.get(k),(float,int))]
    return statistics.median(v) if v else None
-  summary={"scenario":a.scenario,"quota_pct":a.quota,"planned":a.cycles,"attempted":len(rows),"passed":len(good),"idle_pss_kib":baseline,"physical_panel":"NOT_TESTED",
+  summary={"scenario":a.scenario,"profile":a.profile,"width":w,"height":h,"target_fps":target_fps,"quota_pct":a.quota,"planned":a.cycles,"attempted":len(rows),"passed":len(good),"idle_pss_kib":baseline,"physical_panel":"NOT_TESTED",
            **{k:med(k) for k in ("startup_ms","fps","release_ms","host_cpu_pct_one_core","live_app_pss_peak_kib","live_mediaserver_pss_peak_kib","live_touch_ms","grid_touch_ms","post_close_pss_kib")}}
   (out/"summary.json").write_text(json.dumps(summary,indent=2));print("INTEGRATED_SUMMARY",json.dumps(summary),flush=True)
   return 0 if len(good)==a.cycles else 1
