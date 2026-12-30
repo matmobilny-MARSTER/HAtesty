@@ -1,0 +1,61 @@
+name: Physical kit offline-source smoke (synthetic only)
+on:
+  push:
+    branches: [lab/philips-physical-kit-20261231]
+    paths: ['.github/workflows/philips-kit-smoke.yml','physical-kit/**']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.repository == 'matmobilny-MARSTER/HAtesty' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          set -euxo pipefail
+          python3 -m py_compile physical-kit/*.py
+          pwsh -NoProfile -Command '$bad=$false; Get-ChildItem physical-kit/*.ps1 | ForEach-Object {$t=$null;$e=$null;[System.Management.Automation.Language.Parser]::ParseFile($_.FullName,[ref]$t,[ref]$e)|Out-Null;if($e){$e|ForEach-Object {Write-Host $_.Extent.StartLineNumber $_.Message};$bad=$true}};if($bad){exit 1}'
+          if ! command -v ffmpeg; then sudo apt-get update -qq; sudo apt-get install -y --no-install-recommends ffmpeg; fi
+          mkdir -p physical-kit/fixtures smoke
+          curl -fsSL --retry 2 https://github.com/bluenviron/mediamtx/releases/download/v1.11.3/mediamtx_v1.11.3_linux_amd64.tar.gz | tar -xz -C smoke mediamtx
+          for pair in '360 640x360 512k' '720 1280x720 1500k'; do
+            read name size rate <<< "$pair"
+            ffmpeg -v error -f lavfi -i "testsrc2=size=$size:rate=15" -t 3 -an -threads 2 -c:v libx264 -preset ultrafast -profile:v baseline -pix_fmt yuv420p -g 15 -bf 0 -b:v "$rate" "physical-kit/fixtures/h264-$name.mp4"
+          done
+          ffmpeg -v error -f lavfi -i testsrc2=size=320x180 -frames:v 1 -threads 1 smoke/pic.jpg
+          for i in 0 1 2 3 4; do for j in 0 1 2 3; do cp smoke/pic.jpg "physical-kit/fixtures/cam$i-$j.jpg"; done; done
+          python3 physical-kit/lab_server.py --bind 127.0.0.1 --ffmpeg ffmpeg --mediamtx "$PWD/smoke/mediamtx" --profile 720 --stop-file "$PWD/smoke/stop" --out "$PWD/smoke" >smoke/server.log 2>&1 &
+          pid=$!
+          trap 'touch smoke/stop; wait "$pid" || true' EXIT
+          for i in $(seq 1 60); do
+            kill -0 "$pid"
+            if curl -fsS http://127.0.0.1:8767/status > smoke/status.json && python3 -c 'import json; d=json.load(open("smoke/status.json"));assert len(d["counts"])==10 and d["total"]==0'; then break; fi
+            sleep 1
+          done
+          for i in 0 1 2 3 4; do curl -fsS "http://127.0.0.1:8767/jpeg/$i?run=smoke" -o "smoke/cam$i.jpg"; done
+          curl -fsS 'http://127.0.0.1:8767/api/states?run=smoke'
+          curl -fsS 'http://127.0.0.1:8767/api/toggle?run=smoke'
+          for port in 8554 8555; do
+            timeout 20 ffmpeg -v error -rtsp_transport tcp -i "rtsp://127.0.0.1:$port/cam0" -t 4 -f null - &
+            reader=$!
+            sleep 2
+            curl -fsS http://127.0.0.1:8767/status > "smoke/playing-$port.json"
+            python3 -c 'import sys,json; d=json.load(open(sys.argv[1])); assert d["total"]==1,d' "smoke/playing-$port.json"
+            wait "$reader"
+            sleep 2
+            curl -fsS http://127.0.0.1:8767/status > "smoke/after-$port.json"
+            python3 -c 'import sys,json; d=json.load(open(sys.argv[1])); assert d["total"]==0,d' "smoke/after-$port.json"
+          done
+          echo SYNTHETIC_SOURCE_ONLY > smoke/result.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: physical-kit-source-smoke
+          path: |
+            smoke/*.json
+            smoke/*.txt
+            smoke/*.log
+          retention-days: 7
