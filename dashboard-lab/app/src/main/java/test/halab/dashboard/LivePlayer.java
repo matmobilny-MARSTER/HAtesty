@@ -11,13 +11,17 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 import android.view.TextureView;
+import android.widget.FrameLayout;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.nio.ByteBuffer;
 import java.util.Locale;
 
 /** Lab-only player. One worker owns all native/codec resources; never two consumers. */
-final class LivePlayer implements TextureView.SurfaceTextureListener {
+final class LivePlayer  {
     interface Finished { void done(LivePlayer p); }
-    final TextureView view;
+    final FrameLayout view;
+    private volatile Phase active;
     private final Handler ui=new Handler();
     private final String url,cpuUrl,token,test;
     private final Finished finished;
@@ -29,7 +33,7 @@ final class LivePlayer implements TextureView.SurfaceTextureListener {
     private long first,last; private int frames;
     private volatile String codecName="unknown",mode="none";
     private volatile boolean direct;
-    private boolean clean=true;
+    private volatile boolean clean=true;
     private static native long openRtsp(String url);
     private static native int readRtspInto(long ctx,ByteBuffer buffer);
     private static native byte[] configRtsp(long ctx);
@@ -43,27 +47,76 @@ final class LivePlayer implements TextureView.SurfaceTextureListener {
 
     LivePlayer(Context context,String url,String cpuUrl,String token,String test,Finished finished){
         this.url=url;this.cpuUrl=cpuUrl;this.token=token;this.test=test==null?"normal":test;this.finished=finished;
-        view=new TextureView(context);view.setSurfaceTextureListener(this);
-        ui.postDelayed(()->{if(!started&&!stop)requestStop();},8000);
+        view=new FrameLayout(context);
+    }
+    void start(){
+        if(started||stop)return;
+        started=true;new Thread(this::decode,"mat-live-decode").start();
     }
     void requestStop(){
         if(closing==0)closing=SystemClock.elapsedRealtime();
         stop=true;
+        Log.i("MATLIVE","STOP "+token);
         if(!started){started=true;complete("surface_unavailable",false);}
     }
-    @Override public void onSurfaceTextureAvailable(SurfaceTexture t,int w,int h){
-        if(started||stop)return;started=true;
-        final Surface surface=new Surface(t);
-        new Thread(()->decode(surface),"mat-live-decode").start();
+    /** Each producer gets its own fresh BufferQueue. The UI owns view/texture
+     * attachment, the worker owns decoder/RTSP; retire only after both close. */
+    private final class Phase implements TextureView.SurfaceTextureListener {
+        final CountDownLatch ready=new CountDownLatch(1);
+        TextureView texture; Surface surface; SurfaceTexture detached;
+        boolean retiring;
+        @Override public void onSurfaceTextureAvailable(SurfaceTexture t,int w,int h){
+            if(retiring||stop||active!=this){ready.countDown();return;}
+            surface=new Surface(t);ready.countDown();
+        }
+        @Override public void onSurfaceTextureSizeChanged(SurfaceTexture t,int w,int h){}
+        @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture t){
+            if(retiring)return true;
+            detached=t;requestStop();ready.countDown();return false;
+        }
+        @Override public void onSurfaceTextureUpdated(SurfaceTexture t){
+            if(active!=this||stop||!armed||retiring)return;
+            long now=SystemClock.elapsedRealtime();frames++;last=now;
+            if(first==0){first=now;Log.i("MATLIVE","FIRST "+token+" startup_ms="+(first-opened)+" codec="+codecName);}
+            phaseLast=now;
+            if(++phaseFrames==1){phaseFirst=now;Log.i("MATLIVE","PRESENT "+token+" mode="+mode+" codec="+codecName+" phase_ms="+(now-phaseStart));}
+        }
     }
-    @Override public void onSurfaceTextureSizeChanged(SurfaceTexture t,int w,int h){}
-    @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture t){requestStop();return true;}
-    @Override public void onSurfaceTextureUpdated(SurfaceTexture t){
-        if(stop||!armed)return;
-        long now=SystemClock.elapsedRealtime();frames++;last=now;
-        if(first==0){first=now;Log.i("MATLIVE","FIRST "+token+" startup_ms="+(first-opened)+" codec="+codecName);}
-        phaseLast=now;
-        if(++phaseFrames==1){phaseFirst=now;Log.i("MATLIVE","PRESENT "+token+" mode="+mode+" codec="+codecName+" phase_ms="+(now-phaseStart));}
+    private Surface acquire(Phase p) throws Exception {
+        active=p;
+        ui.post(()->{
+            if(stop||active!=p){p.ready.countDown();return;}
+            p.texture=new TextureView(view.getContext());
+            p.texture.setSurfaceTextureListener(p);
+            view.addView(p.texture,new FrameLayout.LayoutParams(-1,-1));
+        });
+        long until=SystemClock.elapsedRealtime()+5000;
+        while(!stop&&SystemClock.elapsedRealtime()<until){
+            if(p.ready.await(100,TimeUnit.MILLISECONDS)){
+                if(p.surface!=null&&!stop){Log.i("MATLIVE","SURFACE_READY "+token+" mode="+mode);return p.surface;}
+                break;
+            }
+        }
+        if(stop)return null;
+        throw new IllegalStateException("surface_acquire_timeout");
+    }
+    private void retire(Phase p){
+        armed=false;
+        if(active!=p)return;
+        final CountDownLatch done=new CountDownLatch(1);
+        ui.post(()->{
+            try{
+                p.retiring=true;
+                if(p.surface!=null){p.surface.release();p.surface=null;}
+                if(p.texture!=null){view.removeView(p.texture);p.texture=null;}
+                if(p.detached!=null){p.detached.release();p.detached=null;}
+                if(active==p)active=null;
+                Log.i("MATLIVE","SURFACE_RETIRED "+token+" mode="+mode);
+            }catch(RuntimeException e){clean=false;Log.e("MATLIVE","surface_retire",e);}
+            finally{done.countDown();}
+        });
+        try{if(!done.await(5,TimeUnit.SECONDS)){clean=false;Log.e("MATLIVE","surface_retire_timeout");}}
+        catch(InterruptedException e){Thread.currentThread().interrupt();clean=false;}
     }
     // KitKat cannot certify hardware acceleration through public API; prefer known
     // Rockchip OMX names. A vendor name is evidence to inspect, not proof of VPU.
@@ -88,8 +141,8 @@ final class LivePlayer implements TextureView.SurfaceTextureListener {
     private void watchdog(){
         if(SystemClock.elapsedRealtime()-phaseLast>8000)throw new IllegalStateException("presentation_timeout");
     }
-    private void media(Surface surface,boolean firstAttempt) throws Exception {
-        long ctx=0;MediaCodec codec=null;boolean codecStarted=false;
+    private void media(boolean firstAttempt) throws Exception {
+        long ctx=0;MediaCodec codec=null;boolean codecStarted=false;Phase phase=new Phase();
         try{
             String name=rockchipCodec();
             if(name==null&&!proxyMediaCodec())throw new IllegalStateException("no_rockchip_candidate");
@@ -101,6 +154,7 @@ final class LivePlayer implements TextureView.SurfaceTextureListener {
             byte[] csd=configRtsp(ctx);if(csd!=null&&csd.length>0)f.setByteBuffer("csd-0",ByteBuffer.wrap(csd));
             codec=name!=null?MediaCodec.createByCodecName(name):MediaCodec.createDecoderByType("video/avc");
             begin("MEDIACODEC",codec.getName());
+            Surface surface=acquire(phase);if(surface==null)return;
             codec.configure(f,surface,null,0);codec.start();codecStarted=true;
             ByteBuffer[] inputs=codec.getInputBuffers();MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
             while(!stop){
@@ -116,73 +170,77 @@ final class LivePlayer implements TextureView.SurfaceTextureListener {
                     codec.queueInputBuffer(index,0,len,Math.max(0,ptsRtsp(ctx)),0);
                 }
                 int out=codec.dequeueOutputBuffer(info,10000);
-                if(out>=0){boolean render=info.size>0;if(render)armed=true;codec.releaseOutputBuffer(out,render);}
+                if(out>=0){boolean render=info.size>0;codec.releaseOutputBuffer(out,render);if(render)armed=true;}
             }
         }finally{
             armed=false;
             if(codec!=null){
                 phaseEnd("MEDIACODEC");
-                try{if(codecStarted)codec.stop();}catch(Exception e){clean=false;Log.e("MATLIVE","stop",e);}
-                try{codec.release();}catch(Exception e){clean=false;Log.e("MATLIVE","release",e);}
+                try{Log.i("MATLIVE","CODEC_STOP_BEGIN "+token);if(codecStarted)codec.stop();Log.i("MATLIVE","CODEC_STOP_END "+token); }catch(Exception e){clean=false;Log.e("MATLIVE","stop",e);}
+                try{Log.i("MATLIVE","CODEC_RELEASE_BEGIN "+token);codec.release();Log.i("MATLIVE","CODEC_RELEASE_END "+token); }catch(Exception e){clean=false;Log.e("MATLIVE","release",e);}
             }
-            if(ctx!=0)try{closeRtsp(ctx);}catch(Exception e){clean=false;Log.e("MATLIVE","RTSP close",e);}
+            if(ctx!=0)try{Log.i("MATLIVE","RTSP_CLOSE_BEGIN "+token);closeRtsp(ctx);Log.i("MATLIVE","RTSP_CLOSE_END "+token); }catch(Exception e){clean=false;Log.e("MATLIVE","RTSP close",e);}
+            retire(phase);
             Log.i("MATLIVE","RELEASE "+token+" mode=MEDIACODEC clean="+clean);
         }
     }
     // Returns true only for the single, bounded upgrade attempt. No mode cycling.
-    private boolean cpu(Surface surface,boolean mayRetry) {
-        long ctx=0;
+    private boolean cpu(boolean mayRetry) throws Exception {
+        long ctx=0;Phase phase=new Phase();
         try{
             begin("CPU","FFmpeg.h264.cpu");
+            Surface surface=acquire(phase);if(surface==null)return false;
             ctx=openCpu(cpuUrl,surface);if(ctx==0)throw new IllegalStateException("cpu_open");
-            armed=true;boolean posted=false;
+            boolean posted=false;
             while(!stop){
                 watchdog();
                 int rc=stepCpu(ctx);if(rc<0){if(stop)break;throw new IllegalStateException("cpu_step_"+rc);}
-                if(rc>0&&!posted){posted=true;Log.i("MATLIVE","CPU_POSTED "+token);}
+                if(rc>0&&!posted){posted=true;Log.i("MATLIVE","CPU_POSTED "+token);armed=true;}
                 if(phaseFrames>=3&&"fault_cpu".equals(test))throw new IllegalStateException("injected_cpu_fault");
-                if(mayRetry&&phaseFrames>=3&&SystemClock.elapsedRealtime()-phaseStart>=("recover".equals(test)?3500:30000))return true;
+                if(mayRetry&&phaseFrames>=3&&phaseFirst>0&&SystemClock.elapsedRealtime()-phaseFirst>=("recover".equals(test)?3500:30000))return true;
             }
             return false;
         }finally{
             armed=false;
             phaseEnd("CPU");
-            if(ctx!=0)try{closeCpu(ctx);}catch(Exception e){clean=false;Log.e("MATLIVE","CPU close",e);}
+            if(ctx!=0)try{Log.i("MATLIVE","CPU_CLOSE_BEGIN "+token);closeCpu(ctx);Log.i("MATLIVE","CPU_CLOSE_END "+token); }catch(Exception e){clean=false;Log.e("MATLIVE","CPU close",e);}
+            retire(phase);
             Log.i("MATLIVE","RELEASE "+token+" mode=CPU clean="+clean);
         }
     }
     private void transition(String from,String to,Throwable why){
-        Log.i("MATLIVE","SWITCH "+token+" from="+from+" to="+to+" reason="+(why==null?"retry":why.getMessage()));
+        Log.i("MATLIVE","SWITCH "+token+" from="+from+" to="+to+" reason="+(why==null?"retry":why.getClass().getSimpleName()+":"+String.valueOf(why.getMessage()).replace('\n',' ')));
+        if(why!=null)Log.e("MATLIVE","SWITCH_CAUSE "+token,why);
     }
-    private void decode(Surface surface){
+    private void decode(){
         String reason="closed";
         try{
             System.loadLibrary("halabdemux");
             if(!stop){
                 boolean fallback="cpu".equals(test);
                 if(!fallback){
-                    try{media(surface,true);}catch(Exception e){
+                    try{media(true);}catch(Exception e){
                         if(!stop){transition("MEDIACODEC","CPU",e);fallback=true;}
                     }
                 }
                 if(fallback&&!stop){
                     if(!clean)throw new IllegalStateException("unsafe_previous_release");
-                    boolean retry=cpu(surface,"recover".equals(test)||("normal".equals(test)&&rockchipCodec()!=null));
+                    boolean retry=cpu("recover".equals(test)||("normal".equals(test)&&rockchipCodec()!=null));
                     if(retry&&!stop){
                         if(!clean)throw new IllegalStateException("unsafe_previous_release");
                         transition("CPU","MEDIACODEC",null);
-                        try{media(surface,false);}catch(Exception e){
+                        try{media(false);}catch(Exception e){
                             if(!stop){
                                 transition("MEDIACODEC","CPU",e);
                                 if(!clean)throw new IllegalStateException("unsafe_previous_release");
-                                cpu(surface,false);
+                                cpu(false);
                             }
                         }
                     }
                 }
             }
         }catch(Throwable e){reason=stop?"closed":"decode_error";Log.e("MATLIVE","ERROR "+token,e);}
-        finally{armed=false;surface.release();complete(reason,clean);}
+        finally{armed=false;complete(reason,clean);}
     }
     private void complete(final String reason,final boolean clean){
         ui.post(()->{

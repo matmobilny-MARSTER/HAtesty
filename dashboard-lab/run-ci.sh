@@ -68,7 +68,9 @@ for quota in 200 100; do
   python3 measure.py --kind X86_API19_PROXY --serial emulator-5554 --base http://10.0.2.2:8767 --apks results/apks --out "results/quota-$quota" --quota "$quota" --cgroup "$CG" --modes "${order[@]}" || status=1
   python3 integrated_measure.py --out "results/integrated-$quota" --quota "$quota" --cgroup "$CG" || status=1
   for scenario in cpu fault_hw recover fault_cpu normal; do
-    python3 integrated_measure.py --out "results/fallback-$quota-$scenario" --quota "$quota" --cgroup "$CG" --scenario "$scenario" --cycles 1 || status=1
+    cycles=1
+    if [[ "$scenario" == fault_hw || "$scenario" == recover ]]; then cycles=3; fi
+    python3 integrated_measure.py --out "results/fallback-$quota-$scenario" --quota "$quota" --cgroup "$CG" --scenario "$scenario" --cycles "$cycles" || status=1
   done
 done
 exit "$status"

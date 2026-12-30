@@ -8,6 +8,7 @@
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
 #include <android/native_window_jni.h>
+#include <android/log.h>
 typedef struct { AVFormatContext *fmt; AVBSFContext *bsf; AVPacket *pkt; int video; int64_t deadline, pts; } Input;
 static int interrupt(void *p){Input *x=p;return av_gettime_relative()>x->deadline;}
 static void destroy(Input *x){if(!x)return;av_packet_free(&x->pkt);av_bsf_free(&x->bsf);avformat_close_input(&x->fmt);free(x);}
@@ -83,8 +84,10 @@ static void cpu_destroy(Cpu *x){
     if(!x)return;
     sws_freeContext(x->scale);av_frame_free(&x->frame);
     avcodec_free_context(&x->decoder);
-    if(x->window)ANativeWindow_release(x->window);
-    if(x->input){x->input->deadline=av_gettime_relative()+1000000;destroy(x->input);}
+    /* Release the decoder and RTSP producer before handing its own BufferQueue
+       back to Java. The next phase never reuses this native window. */
+    if(x->input){x->input->deadline=av_gettime_relative()+1000000;destroy(x->input);x->input=NULL;}
+    if(x->window){ANativeWindow_release(x->window);x->window=NULL;}
     free(x);
 }
 JNIEXPORT jlong JNICALL FN(openCpu)(JNIEnv *e,jclass c,jstring url,jobject surface){
@@ -100,7 +103,7 @@ JNIEXPORT jlong JNICALL FN(openCpu)(JNIEnv *e,jclass c,jstring url,jobject surfa
     x->decoder->thread_count=2;x->decoder->thread_type=FF_THREAD_SLICE;
     if(avcodec_open2(x->decoder,dec,NULL)<0)goto fail;
     return (jlong)(intptr_t)x;
-fail:cpu_destroy(x);return 0;
+fail:__android_log_print(ANDROID_LOG_ERROR,"MATLIVE","native CPU open failed");cpu_destroy(x);return 0;
 }
 static int cpu_render(Cpu *x){
     AVFrame *f=x->frame;
@@ -127,7 +130,7 @@ static int cpu_render(Cpu *x){
 JNIEXPORT jint JNICALL FN(stepCpu)(JNIEnv *e,jclass c,jlong p){
     Cpu *x=(Cpu*)(intptr_t)p;if(!x)return -1;
     int rc=avcodec_receive_frame(x->decoder,x->frame);
-    if(rc==0){int result=cpu_render(x);av_frame_unref(x->frame);return result;}
+    if(rc==0){int result=cpu_render(x);av_frame_unref(x->frame);if(result<0)__android_log_print(ANDROID_LOG_ERROR,"MATLIVE","native CPU render error %d",result);return result;}
     if(rc!=AVERROR(EAGAIN))return -2;
     if(!x->pending){
         if(next_packet(x->input)<0)return -3;

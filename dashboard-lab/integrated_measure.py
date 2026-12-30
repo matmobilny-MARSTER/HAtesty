@@ -15,7 +15,7 @@ def main():
  def adb(*args,timeout=20):
   return sp.run(["adb","-s","emulator-5554",*map(str,args)],capture_output=True,text=True,check=True,timeout=timeout).stdout.replace("\r","")
  def tap(x,y):adb("shell","input","touchscreen","tap",x,y)
- def log():return adb("logcat","-d","-s","MATLIVE:I","MATDASH:I")
+ def log():return adb("logcat","-d","-v","threadtime","-s","MATLIVE:I","MATDASH:I")
  def report():return json.load(urlopen("http://127.0.0.1:8767/report?run="+run,timeout=4))
  def wait(fn,seconds=8):
   end=time.monotonic()+seconds
@@ -88,25 +88,45 @@ def main():
     modes=re.findall(r"PRESENT "+re.escape(token)+r" mode=(\S+) codec=(\S+) phase_ms=(\d+)",L)
     return L,modes
    def sample():
-    n=consumer_count();sel=selected_count(f"cam{camera}")
+    data=json.load(urlopen(f"http://127.0.0.1:{relay[2]}/api/streams",timeout=3))
+    n=sum(len(v.get("consumers") or []) for v in data.values());sel=len(data[f"cam{camera}"].get("consumers") or [])
     samples.append((n,sel))
     v=pss(PKG);m=pss("mediaserver")
     if v is not None:apps.append(v)
     if m is not None:media.append(m)
    deadline=time.monotonic()+32
+   L,modes=trace()
    while time.monotonic()<deadline:
     L,modes=trace();sample()
-    if [m[0] for m in modes]==expected:break
-    if "END "+token in L:break
+    actual=[m[0] for m in modes]
+    if actual==expected or actual!=expected[:len(actual)] or "END "+token in L:break
     time.sleep(.15)
-   else:raise RuntimeError("phase timeout")
-   if scenario!="fault_cpu" and [m[0] for m in modes]==expected:
+   L,modes=trace()
+   reached=[m[0] for m in modes]==expected
+   row["expected_phase_reached"]=reached
+   if scenario!="fault_cpu" and reached and "END "+token not in L:
     touch=toggle();until=time.monotonic()+3
     while time.monotonic()<until:sample();time.sleep(.15)
-    screenshot("live-"+str(i)+".png");tap(1110,715)
-   end=wait(lambda:re.search(r"END "+re.escape(token)+r" reason=(\S+) fps=([\d.]+) frames=(\d+) release_ms=(-?\d+) clean=(\w+) direct=(\w+) codec=(\S+)",log()),12)
-   if not end:raise RuntimeError("no release result")
+    screenshot("live-"+str(i)+".png")
+   # Close even if the expected decoder sequence failed. Do NOT convert a
+   # failed sequence into PASS; preserve evidence of the separate cleanup.
    L,modes=trace()
+   if scenario=="fault_cpu" and "END "+token not in L:
+    wait(lambda:"END "+token in log(),8)
+   L,modes=trace()
+   row["natural_end"]="END "+token in L
+   if not row["natural_end"]:
+    tap(1110,715)
+    row["stop_seen"]=bool(wait(lambda:"STOP "+token in log() or "END "+token in log(),3))
+    if not row["stop_seen"]:
+     tap(1110,715)
+     row["close_retried"]=True
+   end=wait(lambda:re.search(r"END "+re.escape(token)+r" reason=(\S+) fps=([\d.]+) frames=(\d+) release_ms=(-?\d+) clean=(\w+) direct=(\w+) codec=(\S+)",log()),15)
+   L,modes=trace()
+   (out/("cycle-"+str(i)+"-trace.txt")).write_text(L)
+   if not end:
+    row.update(presented_modes=modes,last_log=L[-5000:]);raise RuntimeError("no release result after explicit close")
+
    switches=re.findall(r"SWITCH "+re.escape(token)+r" from=(\S+) to=(\S+) reason=([^\n]+)",L)
    releases=re.findall(r"RELEASE "+re.escape(token)+r" mode=(\S+) clean=(\w+)",L)
    phases=re.findall(r"PHASE_END "+re.escape(token)+r" mode=(\S+) frames=(\d+) fps=([\d.]+)",L)
@@ -117,7 +137,13 @@ def main():
    event_re=r"(RELEASE|SWITCH) "+re.escape(token)+r" (?:mode=|from=)(\S+)"
    events=re.findall(event_re,L)
    order_ok=all(j>0 and events[j-1]==("RELEASE",x[1]) for j,x in enumerate(events) if x[0]=="SWITCH")
+   ready=re.findall(r"SURFACE_READY "+re.escape(token)+r" mode=(\S+)",L)
+   retired=re.findall(r"SURFACE_RETIRED "+re.escape(token)+r" mode=(\S+)",L)
+   surfaces_ok=ready==expected and retired==expected
+   surface_events=re.findall(r"(SURFACE_READY|SURFACE_RETIRED) "+re.escape(token)+r" mode=(\S+)",L)
+   surfaces_ok &= surface_events==[(event,m) for m in expected for event in ("SURFACE_READY","SURFACE_RETIRED")]
    row.update(scenario=scenario,presented_modes=modes,switches=switches,releases=releases,phases=phases,
+    surfaces_ready=ready,surfaces_retired=retired,surface_order_ok=surfaces_ok,
     release_before_switch=order_ok,cpu_posted="CPU_POSTED "+token in L,
     reason=end[1],fps=float(end[2]),frames=int(end[3]),release_ms=int(end[4]),clean=end[5]=="true",direct=end[6]=="true",
     startup_ms=int(first[1]) if first else None,codec=first[2] if first else None,
@@ -128,13 +154,13 @@ def main():
    row["consumer_cleared"]=bool(wait(lambda:consumer_count()==0,5))
    row["jpeg_resumed"]=bool(wait(lambda:jpeg_rounds()>jpeg_before,10))
    row["after"]=consumer_count();row["post_close_pss_kib"]=pss(PKG);row["grid_touch_ms"]=toggle()
-   row["pass"]=all([actual==expected,[(x[0],x[1]) for x in switches]==expected_switches,order_ok,
+   row["pass"]=all([reached,actual==expected,surfaces_ok,[(x[0],x[1]) for x in switches]==expected_switches,order_ok,
     row["cpu_posted"],row["clean"],all(x[1]=="true" for x in releases),row["selected_only"],
-    row["max_consumers"]<=1,row["consumer_cleared"],row["after"]==0,row["grid_returned"],row["jpeg_resumed"],
+    (row["max_consumers"]<=1 if scenario=="fault_cpu" else row["max_consumers"]==1),row["consumer_cleared"],row["after"]==0,row["grid_returned"],row["jpeg_resumed"],
     row["grid_touch_ms"] is not None,row["startup_ms"] is not None,
-    sum(int(x[1]) for x in phases if x[0]=="CPU")>=3,
+    [x[0] for x in phases]==expected and all(int(x[1])>=3 for x in phases),
     row["reason"]==("decode_error" if scenario=="fault_cpu" else "closed"),
-    scenario=="fault_cpu" or (touch is not None and 0<=row["release_ms"]<=8000)])
+    (row["natural_end"] if scenario=="fault_cpu" else (not row["natural_end"] and row.get("stop_seen",False) and not row.get("close_retried",False) and touch is not None and 0<=row["release_ms"]<=8000))])
    return row
   for i in range(1,a.cycles+1):
    camera=(i-1)%5;token=f"?run={run} cycle={i}"
@@ -143,7 +169,9 @@ def main():
     try:
      if row["before"]!=0:raise RuntimeError("prior live consumer")
      fault_cycle(i,camera,token,row)
-    except Exception as e:row["error"]=str(e)
+    except Exception as e:
+     row["error"]=str(e)
+     (out/("cycle-"+str(i)+"-error-logcat.txt")).write_text(log())
     rows.append(row);print("FALLBACK_CYCLE",json.dumps(row),flush=True);(out/"cycles.json").write_text(json.dumps(rows,indent=2))
     if not row["pass"]:break
     continue

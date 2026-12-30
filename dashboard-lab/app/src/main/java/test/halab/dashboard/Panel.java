@@ -113,6 +113,7 @@ public final class Panel extends Activity {
      if(!stopped){((HybridLayout)root).hidePlayer(p);player=null;liveActive=false;nextJpeg=0;canvas.invalidate();android.util.Log.i("MATLIVE","GRID "+token);}
    });
    ((HybridLayout)root).showPlayer(player);
+   player.start();
    canvas.invalidate();
  }
  void closeLive(){if(player!=null)player.requestStop();}
