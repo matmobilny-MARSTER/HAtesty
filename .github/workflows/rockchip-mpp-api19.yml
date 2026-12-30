@@ -1,0 +1,26 @@
+name: Rockchip MPP API19 feasibility
+on:
+  push:
+    branches: [lab/rockchip-mpp-api19]
+    paths: ['.github/workflows/rockchip-mpp-api19.yml', 'mpp-lab/**']
+permissions:
+  contents: read
+concurrency:
+  group: rockchip-mpp-api19
+  cancel-in-progress: false
+jobs:
+  cross-build:
+    if: github.repository == 'matmobilny-MARSTER/HAtesty' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash mpp-lab/build-api19.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mpp-api19-feasibility
+          path: mpp-results/
+          retention-days: 7
