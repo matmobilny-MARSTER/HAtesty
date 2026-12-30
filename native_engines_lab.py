@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Real synthetic transport and x86 emulator measurements, never RK3188 VPU measurement."""
-import json, os, re, statistics, subprocess as sp, threading, time, sys, select
+import json, os, re, statistics, subprocess as sp, threading, time, sys, select, shlex
 from pathlib import Path
 from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,9 +10,10 @@ from lab import OUT, FF
 assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('GITHUB_REPOSITORY')=='matmobilny-MARSTER/HAtesty'
 # Five identical-format cameras; rotate IDs for all engines. 10 cycles/engine/quota, 120 across two independent matrix jobs.
 QUALIFICATION=os.environ.get('NATIVE_QUALIFICATION','full')
-assert QUALIFICATION in ('full','focus','resolution','optimization')
+assert QUALIFICATION in ('full','focus','resolution','optimization','surface')
 OPTIMIZATION=QUALIFICATION=='optimization'
-RESOLUTION=QUALIFICATION in ('resolution','optimization')
+SURFACE=QUALIFICATION=='surface'
+RESOLUTION=QUALIFICATION in ('resolution','optimization','surface')
 sl.PROFILES=([( 'cam0',640,360,15,'512k','baseline'),
               ( 'cam1',1280,720,15,'1500k','baseline'),
               ( 'cam2',1280,720,25,'2500k','baseline'),
@@ -22,9 +23,9 @@ sl.PROFILES=([( 'cam0',640,360,15,'512k','baseline'),
 sl.META={p[0]:dict(width=p[1],height=p[2],fps=p[3],bitrate=p[4],h264=p[5]) for p in sl.PROFILES}
 sl.SCHEDULE=[dict(key=f'cam{i%5}',mode=m,fps=15,rep=i//5+1) for i in range(10) for m in ('mse','webrtc')]
 sl.N=len(sl.SCHEDULE)
-FOCUS=QUALIFICATION in ('focus','resolution','optimization')
+FOCUS=QUALIFICATION in ('focus','resolution','optimization','surface')
 NATIVE_CYCLES=50 if FOCUS else 10
-NATIVE_MODES=('ffmpeg_direct','ffmpeg_sized','ffmpeg_pump') if OPTIMIZATION else ('ffmpeg_direct',) if RESOLUTION else (('ffmpeg','ffmpeg_direct') if FOCUS else ('ffmpeg','ffmpeg_direct','vlc','mediacodec'))
+NATIVE_MODES=('ffmpeg_sized','ffmpeg_surface') if SURFACE else ('ffmpeg_direct','ffmpeg_sized','ffmpeg_pump') if OPTIMIZATION else ('ffmpeg_direct',) if RESOLUTION else (('ffmpeg','ffmpeg_direct') if FOCUS else ('ffmpeg','ffmpeg_direct','vlc','mediacodec'))
 original_sample=sl.sample
 def sample(cg,phase,cycle,with_pss=False):
     return original_sample(cg,phase,cycle,with_pss or phase=='playing')
@@ -85,6 +86,50 @@ def wait_clear(rig,timeout=4):
 def guest_ready():
     try:return 'package:' in sl.adb('shell','pm','path','android') and 'Service activity: found' in sl.adb('shell','service','check','activity')
     except Exception:return False
+class SurfaceSamples:
+    """API19 SurfaceFlinger latency ring; never substitute codec submissions for presentation."""
+    def __init__(self,pkg,mode):
+        self.pkg=pkg;self.mode=mode;self.layer=None;self.timestamps=set();self.raw=[]
+    def poll(self):
+        try:
+            if self.layer is None:
+                listed=sl.adb('shell','dumpsys','SurfaceFlinger','--list',timeout=3)
+                self.raw.append({'list':listed})
+                names=listed.splitlines()
+                if self.mode=='ffmpeg_surface':
+                    matches=[n for n in names if 'SurfaceView' in n and self.pkg in n]
+                    if not matches:matches=[n for n in names if n.strip()=='SurfaceView']
+                else:
+                    matches=[n for n in names if self.pkg in n and 'Panel' in n and 'SurfaceView' not in n]
+                if len(matches)!=1:return
+                self.layer=matches[0].strip()
+            raw=sl.adb('shell','dumpsys SurfaceFlinger --latency '+shlex.quote(self.layer),timeout=3)
+            self.raw.append({'layer':self.layer,'latency':raw})
+            for line in raw.splitlines():
+                p=line.split()
+                if len(p)==3 and all(x.isdigit() for x in p):
+                    # API19 FrameTracker: desiredPresentTime, actualPresentTime, frameReadyTime.
+                    timestamp=int(p[1])
+                    if 0<timestamp<9223372036854775807:self.timestamps.add(timestamp)
+        except (sp.SubprocessError,OSError) as exc:self.raw.append({'error':str(exc)})
+    def result(self,log,token):
+        m=re.search(r'WINDOW_END '+re.escape(token)+r' (\d+) (\d+) ([\d.]+)',log)
+        result={'sf_layer':self.layer,'sf_presented_fps':None,'sf_samples':0,'sf_span_s':0,
+                'texture_update_fps':None,'presentation_verified':False}
+        if not m:return result
+        begin,end=int(m[1]),int(m[2])
+        if self.mode!='ffmpeg_surface':result['texture_update_fps']=float(m[3])
+        timestamps=sorted(t for t in self.timestamps if begin<=t<=end)
+        result['sf_samples']=len(timestamps)
+        if len(timestamps)>=2:
+            span=(timestamps[-1]-timestamps[0])/1e9
+            result['sf_span_s']=span
+            # Require coverage of at least 75% of the actual measured window.
+            if span>=max(2.0,.75*(end-begin)/1e9):
+                result['sf_presented_fps']=(len(timestamps)-1)/span
+        result['presentation_verified']=(result['sf_presented_fps'] is not None if self.mode=='ffmpeg_surface' else result['texture_update_fps'] is not None)
+        return result
+
 def run_native(rig,cg,quota,mode,bridge):
     pkg='test.halab.engines.'+('vlc' if mode=='vlc' else 'codec')
     out=OUT/f'comparison-{quota}-{mode}';out.mkdir(exist_ok=True)
@@ -97,7 +142,7 @@ def run_native(rig,cg,quota,mode,bridge):
         try:
             if not guest_ready():raise RuntimeError('GUEST_SYSTEM_UNAVAILABLE')
             if not installed:raise RuntimeError('APK build/install unavailable')
-            if mode in ('ffmpeg','ffmpeg_direct','ffmpeg_sized','ffmpeg_pump') and (not (OUT/'native-build/codec-abi.txt').exists() or 'lib/x86/libhalabdemux.so' not in (OUT/'native-build/codec-abi.txt').read_text()):
+            if mode in ('ffmpeg','ffmpeg_direct','ffmpeg_sized','ffmpeg_pump','ffmpeg_surface') and (not (OUT/'native-build/codec-abi.txt').exists() or 'lib/x86/libhalabdemux.so' not in (OUT/'native-build/codec-abi.txt').read_text()):
                 row['reason']='BUILD_BLOCKED_MISSING_JNI';rows.append(row);sl.write_json(out/'cycles.json',rows);print('ENGINE',json.dumps(row),flush=True);continue
             wait_clear(rig)
             row['before']=sl.consumers(rig)
@@ -105,16 +150,18 @@ def run_native(rig,cg,quota,mode,bridge):
             sl.adb('logcat','-c')
             uri=(f'http://10.0.2.2:8767/ts/{key}' if mode=='mediacodec' else f'rtsp://10.0.2.2:{rig.relay[1]}/{key}')
             start=time.monotonic();cpu=sl.cpu_stat(cg);row['pss_before_kib']=pss(pkg)
-            launch=sl.adb('shell','am','start','-W','-n',pkg+'/test.halab.engines.Panel','--es','mode',mode,'--es','url',uri,'--es','token',token,'--ei','fixture_width',str(row['width']),'--ei','fixture_height',str(row['height']),timeout=20)
+            launch=sl.adb('shell','am','start','-W','-n',pkg+'/test.halab.engines.Panel','--es','mode',mode,'--es','url',uri,'--es','token',token,'--ei','fixture_width',str(row['width']),'--ei','fixture_height',str(row['height']),'--ez','compare_surface',str(SURFACE).lower(),timeout=20)
             (out/f'{i+1}-launch.txt').write_text(launch)
             if 'Status: ok' not in launch or 'Error:' in launch or 'Exception' in launch:
                 raise RuntimeError('ACTIVITY_LAUNCH_FAILED: '+launch)
             if not guest_ready():raise RuntimeError('GUEST_SYSTEM_UNAVAILABLE_AFTER_LAUNCH')
             max_clients=0;mem=[];sysmem=[];log='';measure_start=time.monotonic()
+            sf=SurfaceSamples(pkg,mode) if SURFACE else None
             while time.monotonic()-measure_start<20:
                 max_clients=max(max_clients,sl.consumers(rig))
                 log=sl.adb('logcat','-d','-s','HALABENG:I',timeout=10)
                 if 'RESULT '+token+' ' in log:break
+                if sf and 'WINDOW_START '+token+' ' in log:sf.poll()
                 if time.monotonic()-measure_start>1:
                     a=pss(pkg);b=pss('mediaserver')
                     if a is not None:mem.append(a)
@@ -136,7 +183,17 @@ def run_native(rig,cg,quota,mode,bridge):
             formats=re.findall(r'OUTPUT_FORMAT '+re.escape(token)+r' (\d+)x(\d+)',log)
             row['output_dimensions']=[list(map(int,p)) for p in formats]
             row['resolution_verified']=bool(formats) and list(map(int,formats[-1]))==[row['width'],row['height']]
-            row['pass']=row.get('reason')=='played' and 0<=row.get('startup_ms',-1)<=8000 and row.get('fps',0)>=(0.9*row['target_fps'] if RESOLUTION else 11.25) and (not RESOLUTION or row['resolution_verified']) and row.get('release_ms',99999)<=3000 and row.get('released') and max_clients==1 and row['after']==0 and row['natural_consumer_release_ms'] is not None and row['natural_consumer_release_ms']<=3000 and (mode not in ('ffmpeg_direct','ffmpeg_sized','ffmpeg_pump') or row['input_path']=='direct')
+            row['pass']=row.get('reason')=='played' and 0<=row.get('startup_ms',-1)<=8000 and row.get('fps',0)>=(0.9*row['target_fps'] if RESOLUTION else 11.25) and (not RESOLUTION or row['resolution_verified']) and row.get('release_ms',99999)<=3000 and row.get('released') and max_clients==1 and row['after']==0 and row['natural_consumer_release_ms'] is not None and row['natural_consumer_release_ms']<=3000 and (mode not in ('ffmpeg_direct','ffmpeg_sized','ffmpeg_pump','ffmpeg_surface') or row['input_path']=='direct')
+            if sf:
+                row['submitted_fps']=row.get('fps')
+                row['fps_metric']='codec_output_submissions'
+                row['startup_metric']='first_codec_output_submission'
+                row['decoder_pass']=bool(row['pass'])
+                row.update(sf.result(log,token))
+                (out/f'{i+1}-surfaceflinger.json').write_text(json.dumps(sf.raw,indent=2))
+                presented=row['sf_presented_fps'] if mode=='ffmpeg_surface' else row['texture_update_fps']
+                row['presentation_metric']='surfaceflinger_actual_present' if mode=='ffmpeg_surface' else 'texture_update_callback'
+                row['pass']=bool(row['decoder_pass'] and row['presentation_verified'] and presented is not None and presented>=.9*row['target_fps'])
             # A force stop is a recovery action, never counted as a natural release pass.
             if not row.get('released') or row['after']:
                 row['forced_recovery']=True
@@ -177,7 +234,7 @@ def aggregate(rows):
                 'resolution_verified_count':sum(bool(r.get('resolution_verified')) for r in rr),
                 'decode_error_count':sum(r.get('reason')=='decode_error' for r in rr),
                 'packet_capacity_error_count':sum(bool(r.get('packet_capacity_errors')) for r in rr),
-                'median_observed_fps':metric('fps'),'median_startup_ms':metric('startup_ms',True),
+                'median_observed_fps':metric('fps'),'median_submitted_fps':metric('submitted_fps'),'median_sf_presented_fps':metric('sf_presented_fps'),'median_texture_update_fps':metric('texture_update_fps'),'decoder_pass_count':sum(bool(r.get('decoder_pass')) for r in rr),'presentation_verified_count':sum(bool(r.get('presentation_verified')) for r in rr),'median_startup_ms':metric('startup_ms',True),
                 'median_release_ms':metric('release_ms',True),'median_cpu_pct_one_core':metric('cpu_pct_one_core'),
                 'median_app_pss_peak_sample_kib':metric('app_pss_peak_sample_kib'),
                 'median_mediaserver_pss_peak_sample_kib':metric('mediaserver_pss_peak_sample_kib'),

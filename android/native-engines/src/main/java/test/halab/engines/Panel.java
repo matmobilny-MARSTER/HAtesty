@@ -7,6 +7,9 @@ import android.util.Log;
 import android.graphics.SurfaceTexture;
 import android.view.TextureView;
 import android.view.Surface;
+import android.view.SurfaceView;
+import android.view.SurfaceHolder;
+import java.util.concurrent.atomic.AtomicInteger;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.media.MediaExtractor;
@@ -15,7 +18,10 @@ public class Panel extends Activity {
     private final Handler h=new Handler();
     private volatile boolean stop, ended;
     private long started, first, measureStart;
-    private int frames, base;
+    private int frames, base, submittedBase;
+    private final AtomicInteger submitted=new AtomicInteger();
+    private boolean comparison, ownsSurface;
+    private long windowStartNs;
     private String mode, url, token; private volatile String name="unknown";
     private Surface surface; private Engine engine; private Thread worker;
     private static native long openRtsp(String url);
@@ -30,30 +36,63 @@ public class Panel extends Activity {
         super.onCreate(b);
         mode=getIntent().getStringExtra("mode");url=getIntent().getStringExtra("url");token=getIntent().getStringExtra("token");
         started=SystemClock.elapsedRealtime();
+        comparison=getIntent().getBooleanExtra("compare_surface",false);
+        if("ffmpeg_surface".equals(mode)){
+            SurfaceView sv=new SurfaceView(this);
+            sv.getHolder().addCallback(new SurfaceHolder.Callback(){
+                public void surfaceCreated(SurfaceHolder holder){startDecoder(holder.getSurface(),false);}
+                public void surfaceChanged(SurfaceHolder holder,int format,int width,int height){}
+                public void surfaceDestroyed(SurfaceHolder holder){if(!ended)done("surface_destroyed");}
+            });
+            setContentView(sv);
+        }else{
         TextureView tv=new TextureView(this);
         tv.setSurfaceTextureListener(new TextureView.SurfaceTextureListener(){
             public void onSurfaceTextureAvailable(SurfaceTexture t,int w,int h0){
-                surface=new Surface(t);
-                try {
-                    if("vlc".equals(mode)){engine=new Engine(Panel.this,surface,url);name="libvlc-hw-requested";}
-                    else {worker=new Thread(()->decode(),"halab-decoder");worker.start();}
-                } catch(Throwable e){done("open_error");Log.e("HALABENG","open",e);}
+                startDecoder(new Surface(t),true);
             }
             public void onSurfaceTextureSizeChanged(SurfaceTexture t,int w,int h0){}
-            public boolean onSurfaceTextureDestroyed(SurfaceTexture t){return true;}
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture t){if(comparison&&!ended)done("surface_destroyed");return true;}
             public void onSurfaceTextureUpdated(SurfaceTexture t){
                 if(ended)return;frames++;
-                if(first==0){first=SystemClock.elapsedRealtime();h.postDelayed(()->{base=frames;measureStart=SystemClock.elapsedRealtime();h.postDelayed(()->done("played"),4000);},1000);}
+                if(!comparison&&first==0){first=SystemClock.elapsedRealtime();h.postDelayed(()->{base=frames;measureStart=SystemClock.elapsedRealtime();h.postDelayed(()->done("played"),4000);},1000);}
             }
         });
         setContentView(tv);
+        }
         h.postDelayed(()->{if(first==0)done("first_frame_timeout");},10000);
+    }
+    private void startDecoder(Surface target,boolean owned){
+        if(ended||worker!=null||engine!=null){if(owned)target.release();return;}
+        surface=target;ownsSurface=owned;
+        try {
+            if("vlc".equals(mode)){engine=new Engine(this,surface,url);name="libvlc-hw-requested";}
+            else {worker=new Thread(()->decode(),"halab-decoder");worker.start();}
+        }catch(Throwable e){done("open_error");Log.e("HALABENG","open",e);}
+    }
+    // Same decoder-output metric for both renderers, not a display presentation count.
+    private void recordOutput(){
+        if(!comparison||stop)return;
+        if(submitted.incrementAndGet()==1){
+            final long arrival=SystemClock.elapsedRealtime();
+            h.post(()->{
+                if(ended)return;
+                first=arrival;
+                h.postDelayed(()->{
+                    if(ended)return;
+                    base=frames;submittedBase=submitted.get();
+                    windowStartNs=System.nanoTime();measureStart=SystemClock.elapsedRealtime();
+                    Log.i("HALABENG","WINDOW_START "+token+" "+windowStartNs);
+                    h.postDelayed(()->done("played"),4000);
+                },1000);
+            });
+        }
     }
     private void decode(){
         MediaCodec codec=null;MediaExtractor extractor=null;long ctx=0;
         try{
             MediaFormat fmt;
-            boolean sized="ffmpeg_sized".equals(mode)||"ffmpeg_pump".equals(mode);
+            boolean sized="ffmpeg_sized".equals(mode)||"ffmpeg_pump".equals(mode)||"ffmpeg_surface".equals(mode);
             boolean pump="ffmpeg_pump".equals(mode);
             boolean direct="ffmpeg_direct".equals(mode)||sized;
             if("ffmpeg".equals(mode)||direct){
@@ -116,7 +155,7 @@ public class Panel extends Activity {
                         if(output.containsKey("crop-top")&&output.containsKey("crop-bottom"))h=output.getInteger("crop-bottom")-output.getInteger("crop-top")+1;
                         Log.i("HALABENG","OUTPUT_FORMAT "+token+" "+w+"x"+h);
                     }
-                    if(out>=0){codec.releaseOutputBuffer(out,info.size>0);if((info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0)break;}
+                    if(out>=0){boolean render=info.size>0;codec.releaseOutputBuffer(out,render);if(render)recordOutput();if((info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0)break;}
                     if(eos&&out<0&&(!direct||SystemClock.elapsedRealtime()-eosAt>500))break;
                 }
             }
@@ -138,7 +177,7 @@ public class Panel extends Activity {
                 if(f.containsKey("crop-top")&&f.containsKey("crop-bottom"))h=f.getInteger("crop-bottom")-f.getInteger("crop-top")+1;
                 Log.i("HALABENG","OUTPUT_FORMAT "+token+" "+w+"x"+h);
             }else if(out>=0){
-                codec.releaseOutputBuffer(out,info.size>0);
+                boolean render=info.size>0;codec.releaseOutputBuffer(out,render);if(render)recordOutput();
                 if((info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0)return true;
             }
         }
@@ -146,7 +185,12 @@ public class Panel extends Activity {
     }
     private void done(String reason){
         if(ended)return;ended=true;long end=SystemClock.elapsedRealtime();stop=true;
-        double fps=measureStart==0?0:(frames-base)*1000.0/Math.max(1,end-measureStart);
+        int count=comparison?submitted.get():frames;
+        double fps=measureStart==0?0:(count-(comparison?submittedBase:base))*1000.0/Math.max(1,end-measureStart);
+        if(comparison&&windowStartNs!=0){
+            double textureFps=(frames-base)*1000.0/Math.max(1,end-measureStart);
+            Log.i("HALABENG","WINDOW_END "+token+" "+windowStartNs+" "+System.nanoTime()+" "+textureFps);
+        }
         boolean vlcReleased=true;
         try{if(engine!=null){engine.close();engine=null;}}catch(Throwable e){vlcReleased=false;Log.e("HALABENG","vlc release",e);}
         final boolean initial=vlcReleased;
@@ -155,8 +199,8 @@ public class Panel extends Activity {
             try{if(worker!=null){worker.join(4000);released=initial&&!worker.isAlive();}}catch(Throwable e){released=false;Log.e("HALABENG","release",e);}
             final boolean ok=released;
             h.post(()->{
-                if(surface!=null){surface.release();surface=null;}
-                Log.i("HALABENG","RESULT "+token+" "+reason+" startup_ms="+(first==0?-1:first-started)+" fps="+fps+" frames="+frames+" release_ms="+(SystemClock.elapsedRealtime()-end)+" released="+ok+" codec="+name.replace(' ','_'));
+                if(surface!=null){if(ownsSurface)surface.release();surface=null;}
+                Log.i("HALABENG","RESULT "+token+" "+reason+" startup_ms="+(first==0?-1:first-started)+" fps="+fps+" frames="+count+" release_ms="+(SystemClock.elapsedRealtime()-end)+" released="+ok+" codec="+name.replace(' ','_'));
                 finish();
             });
         },"halab-release").start();

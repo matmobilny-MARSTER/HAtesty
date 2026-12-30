@@ -6,10 +6,10 @@ on:
   workflow_dispatch:
     inputs:
       qualification:
-        description: 'A/B/C optimization, resolution sweep, focused endurance, or full comparison'
+        description: 'SurfaceView vs TextureView, A/B/C optimization, resolution sweep, or full comparison'
         type: choice
-        options: [optimization, resolution, focus, full]
-        default: optimization
+        options: [surface, optimization, resolution, focus, full]
+        default: surface
 permissions:
   contents: read
 concurrency:
@@ -33,7 +33,7 @@ jobs:
           SIGNAL_SWEEP: '1'
           NATIVE_ENGINES: '1'
           NATIVE_QUOTA: ${{ matrix.quota }}
-          NATIVE_QUALIFICATION: ${{ inputs.qualification || 'optimization' }}
+          NATIVE_QUALIFICATION: ${{ inputs.qualification || 'surface' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
