@@ -1,0 +1,51 @@
+name: Philips physical kit - optimized codec build only
+on:
+  push:
+    branches: [lab/philips-physical-kit-20261231]
+    paths: ['.github/workflows/philips-physical-kit.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'matmobilny-MARSTER/HAtesty' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '7.4'
+          cache-disabled: true
+      - name: Build exact optimized demux and codec APK (no emulator)
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          sdkmanager 'platforms;android-33' 'build-tools;35.0.0'
+          sed '/^status=0/,$d' scripts/native-engines-build.sh > /tmp/physical-build-functions.sh
+          source /tmp/physical-build-functions.sh
+          build_ffmpeg
+          gradle --no-daemon -p android/native-engines assembleCodecDebug
+          mkdir -p kit
+          cp android/native-engines/build/outputs/apk/codec/debug/*apk kit/optimized-codec.apk
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging kit/optimized-codec.apk | tee kit/badging.txt
+          grep -q "sdkVersion:'19'" kit/badging.txt
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --min-sdk-version 19 --verbose kit/optimized-codec.apk | tee kit/signature.txt
+          unzip -Z1 kit/optimized-codec.apk | tee kit/entries.txt
+          grep -Fxq 'lib/armeabi-v7a/libhalabdemux.so' kit/entries.txt
+          cp results/native-build/ffmpeg-config-*.h kit/
+          cp .build/ffmpeg/source.tar.xz kit/ffmpeg-6.1.2-source.tar.xz
+          cp android/native-engines/demux.c kit/
+          sha256sum kit/optimized-codec.apk > kit/sha256.txt
+          git rev-parse HEAD > kit/commit.txt
+          echo BUILD_ONLY_NOT_PHYSICAL > kit/scope.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: optimized-codec-physical-kit
+          path: kit/
+          retention-days: 7
