@@ -83,6 +83,8 @@ def main():
    expected={"cpu":["CPU"],"normal":["CPU"],"fault_hw":["MEDIACODEC","CPU"],"recover":["MEDIACODEC","CPU","MEDIACODEC"],"fault_cpu":["MEDIACODEC","CPU"]}[scenario]
    jpeg_before=jpeg_rounds();start=time.monotonic();c0=cpu();tap(136+250*camera,520)
    samples=[];apps=[];media=[];touch=None
+   def ended(L):
+    return re.search(r"(?m)\bMATLIVE\s*:\s*END "+re.escape(token)+r" reason=",L) is not None
    def trace():
     L=log()
     modes=re.findall(r"PRESENT "+re.escape(token)+r" mode=(\S+) codec=(\S+) phase_ms=(\d+)",L)
@@ -99,33 +101,38 @@ def main():
    while time.monotonic()<deadline:
     L,modes=trace();sample()
     actual=[m[0] for m in modes]
-    if actual==expected or actual!=expected[:len(actual)] or "END "+token in L:break
+    if actual==expected or actual!=expected[:len(actual)] or ended(L):break
     time.sleep(.15)
    L,modes=trace()
    reached=[m[0] for m in modes]==expected
    row["expected_phase_reached"]=reached
-   if scenario!="fault_cpu" and reached and "END "+token not in L:
+   if scenario!="fault_cpu" and reached and not ended(L):
     touch=toggle();until=time.monotonic()+3
     while time.monotonic()<until:sample();time.sleep(.15)
     screenshot("live-"+str(i)+".png")
    # Close even if the expected decoder sequence failed. Do NOT convert a
    # failed sequence into PASS; preserve evidence of the separate cleanup.
    L,modes=trace()
-   if scenario=="fault_cpu" and "END "+token not in L:
-    wait(lambda:"END "+token in log(),8)
+   if scenario=="fault_cpu" and not ended(L):
+    wait(lambda:ended(log()),8)
    L,modes=trace()
-   row["natural_end"]="END "+token in L
+   reached=[m[0] for m in modes]==expected
+   row["expected_phase_reached"]=reached
+   row["natural_end"]=ended(L)
    if not row["natural_end"]:
     tap(1110,715)
-    row["stop_seen"]=bool(wait(lambda:"STOP "+token in log() or "END "+token in log(),3))
+    row["stop_seen"]=bool(wait(lambda:"STOP "+token in log() or ended(log()),3))
     if not row["stop_seen"]:
      tap(1110,715)
      row["close_retried"]=True
-   end=wait(lambda:re.search(r"END "+re.escape(token)+r" reason=(\S+) fps=([\d.]+) frames=(\d+) release_ms=(-?\d+) clean=(\w+) direct=(\w+) codec=(\S+)",log()),15)
+   end=wait(lambda:re.search(r"(?m)\bMATLIVE\s*:\s*END "+re.escape(token)+r" reason=(\S+) fps=([\d.]+) frames=(\d+) release_ms=(-?\d+) clean=(\w+) direct=(\w+) codec=(\S+)",log()),15)
    L,modes=trace()
    (out/("cycle-"+str(i)+"-trace.txt")).write_text(L)
    if not end:
-    row.update(presented_modes=modes,last_log=L[-5000:]);raise RuntimeError("no release result after explicit close")
+    row.update(presented_modes=modes,last_log=L[-5000:])
+    screenshot("no-release-"+str(i)+".png")
+    (out/("cycle-"+str(i)+"-window.txt")).write_text(adb("shell","dumpsys","window"))
+    raise RuntimeError("no release result after explicit close")
 
    switches=re.findall(r"SWITCH "+re.escape(token)+r" from=(\S+) to=(\S+) reason=([^\n]+)",L)
    releases=re.findall(r"RELEASE "+re.escape(token)+r" mode=(\S+) clean=(\w+)",L)
@@ -179,7 +186,11 @@ def main():
     if row["before"]!=0:raise RuntimeError("prior live consumer")
     start=time.monotonic();c0=cpu();tap(136+250*camera,520)
     first=wait(lambda:re.search(r"FIRST "+re.escape(token)+r" startup_ms=(\d+) codec=(\S+)",log()),10)
-    if not first:raise RuntimeError("no first presented frame")
+    if not first:
+     (out/("cycle-"+str(i)+"-no-first-logcat.txt")).write_text(log())
+     screenshot("no-first-"+str(i)+".png")
+     (out/("cycle-"+str(i)+"-window.txt")).write_text(adb("shell","dumpsys","window"))
+     raise RuntimeError("no first presented frame")
     row.update(startup_ms=int(first[1]),codec=first[2])
     if i==1:screenshot("live.png")
     # Keep dashboard interactive while live video plays.
@@ -194,7 +205,7 @@ def main():
      time.sleep(.25)
     row.update(max_consumers=max_clients,selected_only=selected_ok,live_app_pss_peak_kib=max(apps,default=None),live_mediaserver_pss_peak_kib=max(media,default=None))
     jpeg_before=jpeg_rounds();tap(1110,715)
-    end=wait(lambda:re.search(r"END "+re.escape(token)+r" reason=(\S+) fps=([\d.]+) frames=(\d+) release_ms=(-?\d+) clean=(\w+) direct=(\w+) codec=(\S+)",log()),8)
+    end=wait(lambda:re.search(r"(?m)\bMATLIVE\s*:\s*END "+re.escape(token)+r" reason=(\S+) fps=([\d.]+) frames=(\d+) release_ms=(-?\d+) clean=(\w+) direct=(\w+) codec=(\S+)",log()),8)
     if not end:raise RuntimeError("no release result")
     row.update(reason=end[1],fps=float(end[2]),frames=int(end[3]),release_ms=int(end[4]),clean=end[5]=="true",direct=end[6]=="true")
     row["host_cpu_pct_one_core"]=(cpu()-c0)/1e6/(time.monotonic()-start)*100
