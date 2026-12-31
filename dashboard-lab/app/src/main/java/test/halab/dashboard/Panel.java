@@ -108,7 +108,7 @@ public final class Panel extends Activity {
    liveActive=true;final int id=++liveSeq;final String token=query+" cycle="+id;
    String cpuBase=getIntent().getStringExtra("rtsp_cpu");
    if(cpuBase==null||!cpuBase.matches("rtsp://[0-9.]+:[0-9]+"))cpuBase=rtspBase;
-   player=new LivePlayer(this,rtspBase+"/cam"+camera,cpuBase+"/cam"+camera,token,getIntent().getStringExtra("decoder_test"),getIntent().getIntExtra("fixture_width",0),getIntent().getIntExtra("fixture_height",0),p->{
+   player=new LivePlayer(this,rtspBase+"/cam"+camera,cpuBase+"/cam"+camera,token,getIntent().getStringExtra("decoder_test"),getIntent().getIntExtra("fixture_width",0),getIntent().getIntExtra("fixture_height",0),getIntent().getBooleanExtra("hardware_surface",false),p->{
      if(player!=p)return;
      if(!stopped){((HybridLayout)root).hidePlayer(p);player=null;liveActive=false;nextJpeg=0;canvas.invalidate();android.util.Log.i("MATLIVE","GRID "+token);}
    });
@@ -132,5 +132,6 @@ public final class Panel extends Activity {
  @Override public boolean dispatchTouchEvent(MotionEvent e){if(e.getAction()==MotionEvent.ACTION_UP)android.util.Log.i("MATDASH","touch_up x="+e.getX()+" y="+e.getY());return super.dispatchTouchEvent(e);}
  @Override protected void onDestroy(){stopped=true;if(player!=null)player.requestStop();h.removeCallbacksAndMessages(null);if(web!=null){web.stopLoading();web.destroy();}if(gecko!=null)try{gecko.getClass().getMethod("stop").invoke(gecko);}catch(Exception ignored){}io.shutdownNow();super.onDestroy();}
 }
+
 
 
