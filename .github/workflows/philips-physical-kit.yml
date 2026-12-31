@@ -1,13 +1,13 @@
-name: Philips physical kit - optimized codec build only
+name: Philips standalone hold correction (build only)
 on:
   push:
-    branches: [lab/philips-physical-kit-20261231]
+    branches: [lab/philips-standalone-hold-fix]
     paths: ['.github/workflows/philips-physical-kit.yml']
 permissions:
   contents: read
 jobs:
   build:
-    if: github.repository == 'matmobilny-MARSTER/HAtesty' && github.event.repository.private == false
+    if: github.repository == 'matmobilny-MARSTER/HAtesty' && github.event.repository.private == false && github.ref == 'refs/heads/lab/philips-standalone-hold-fix'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -46,6 +46,6 @@ jobs:
           echo BUILD_ONLY_NOT_PHYSICAL > kit/scope.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: optimized-codec-physical-kit
+          name: optimized-codec-hold-fix-BUILD-ONLY
           path: kit/
           retention-days: 7
