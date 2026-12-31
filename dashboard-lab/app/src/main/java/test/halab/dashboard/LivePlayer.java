@@ -1,6 +1,14 @@
 package test.halab.dashboard;
 
 import android.content.Context;
+import android.content.ComponentName;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.os.Bundle;
+import android.os.IBinder;
+import android.os.Message;
+import android.os.Messenger;
+import android.os.RemoteException;
 import android.graphics.SurfaceTexture;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
@@ -27,7 +35,8 @@ final class LivePlayer  {
     private final Handler ui=new Handler();
     private final String url,cpuUrl,token,test;
     private final int fixtureWidth,fixtureHeight;
-    private final boolean hardwareSurface;
+    private final boolean hardwareSurface,isolated;
+    private volatile boolean remoteDied;
     private final Finished finished;
     private final long opened=SystemClock.elapsedRealtime();
     private volatile boolean stop,started;
@@ -38,20 +47,20 @@ final class LivePlayer  {
     private volatile String codecName="unknown",mode="none";
     private volatile boolean direct;
     private volatile boolean clean=true;
-    private static native long openRtsp(String url);
-    private static native int readRtspInto(long ctx,ByteBuffer buffer);
-    private static native byte[] configRtsp(long ctx);
-    private static native long ptsRtsp(long ctx);
-    private static native int widthRtsp(long ctx);
-    private static native int heightRtsp(long ctx);
-    private static native void closeRtsp(long ctx);
-    private static native long openCpu(String url,Surface surface);
-    private static native int stepCpu(long ctx);
-    private static native void closeCpu(long ctx);
+    static native long openRtsp(String url);
+    static native int readRtspInto(long ctx,ByteBuffer buffer);
+    static native byte[] configRtsp(long ctx);
+    static native long ptsRtsp(long ctx);
+    static native int widthRtsp(long ctx);
+    static native int heightRtsp(long ctx);
+    static native void closeRtsp(long ctx);
+    static native long openCpu(String url,Surface surface);
+    static native int stepCpu(long ctx);
+    static native void closeCpu(long ctx);
 
-    LivePlayer(Context context,String url,String cpuUrl,String token,String test,int fixtureWidth,int fixtureHeight,boolean hardwareSurface,Finished finished){
+    LivePlayer(Context context,String url,String cpuUrl,String token,String test,int fixtureWidth,int fixtureHeight,boolean hardwareSurface,boolean isolated,Finished finished){
         this.url=url;this.cpuUrl=cpuUrl;this.token=token;this.test=test==null?"normal":test;this.finished=finished;
-        this.fixtureWidth=fixtureWidth;this.fixtureHeight=fixtureHeight;this.hardwareSurface=hardwareSurface;
+        this.fixtureWidth=fixtureWidth;this.fixtureHeight=fixtureHeight;this.hardwareSurface=hardwareSurface||isolated;this.isolated=isolated;
         view=new FrameLayout(context);
     }
     void start(){
@@ -164,7 +173,81 @@ final class LivePlayer  {
     private void watchdog(){
         if(SystemClock.elapsedRealtime()-phaseLast>8000)throw new IllegalStateException("presentation_timeout");
     }
+    private void isolatedMedia(boolean firstAttempt) throws Exception {
+        final Phase phase=new Phase();
+        final Context context=view.getContext().getApplicationContext();
+        final CountDownLatch completed=new CountDownLatch(1);
+        final CountDownLatch unbound=new CountDownLatch(1);
+        final Messenger[] remote={null};
+        final boolean[] bound={false},result={false},released={false},died={false};
+        final String[] error={"isolated_timeout"};
+        String name=rockchipCodec();
+        if(name==null){
+            if(!proxyMediaCodec())throw new IllegalStateException("no_rockchip_candidate");
+            MediaCodec probe=MediaCodec.createDecoderByType("video/avc");
+            try{name=probe.getName();}finally{probe.release();}
+        }
+        begin("MEDIACODEC",name);
+        final String decoder=name;
+        final Messenger client=new Messenger(new Handler(){
+            @Override public void handleMessage(Message msg){
+                if(completed.getCount()==0)return;
+                if(msg.what==CodecWorkerService.FRAME){
+                    armed=true;direct=true;phase.recordFrame();
+                }else if(msg.what==CodecWorkerService.DONE){
+                    Bundle b=msg.getData();result[0]=b.getBoolean("ok");released[0]=b.getBoolean("clean");
+                    error[0]=b.getString("error");completed.countDown();
+                }
+            }
+        });
+        ServiceConnection connection=new ServiceConnection(){
+            @Override public void onServiceConnected(ComponentName n,IBinder binder){
+                if(completed.getCount()==0)return;
+                remote[0]=new Messenger(binder);
+                if(stop){result[0]=true;released[0]=true;completed.countDown();return;}
+                Message m=Message.obtain(null,CodecWorkerService.START);m.replyTo=client;
+                Bundle b=new Bundle();b.putParcelable("surface",phase.surface);b.putString("url",url);
+                b.putString("token",token);b.putString("codec",decoder);b.putInt("width",fixtureWidth);b.putInt("height",fixtureHeight);
+                b.putBoolean("inject_process",firstAttempt&&"fault_process".equals(test));
+                b.putBoolean("inject",firstAttempt&&("fault_hw".equals(test)||"recover".equals(test)||"fault_cpu".equals(test)));
+                m.setData(b);
+                try{remote[0].send(m);}catch(RemoteException e){died[0]=true;completed.countDown();}
+            }
+            @Override public void onServiceDisconnected(ComponentName n){died[0]=true;completed.countDown();}
+        };
+        try{
+            if(acquire(phase)==null)return;
+            ui.post(()->{
+                try{bound[0]=context.bindService(new Intent(context,CodecWorkerService.class),connection,Context.BIND_AUTO_CREATE);
+                    if(!bound[0])completed.countDown();}
+                catch(RuntimeException e){completed.countDown();}
+            });
+            boolean sentStop=false;long stopAt=0;
+            while(!completed.await(100,TimeUnit.MILLISECONDS)){
+                if(stop&&!sentStop){sentStop=true;stopAt=SystemClock.elapsedRealtime();ui.post(()->{
+                    if(remote[0]!=null)try{remote[0].send(Message.obtain(null,CodecWorkerService.STOP));}catch(RemoteException e){died[0]=true;completed.countDown();}
+                });}
+                if((sentStop&&SystemClock.elapsedRealtime()-stopAt>8000)||(!sentStop&&SystemClock.elapsedRealtime()-phaseLast>12000)){
+                    clean=false;throw new IllegalStateException("isolated_worker_timeout");
+                }
+            }
+            if(died[0]){remoteDied=true;clean=false;Log.e("MATLIVE","ISOLATED_PROCESS_DIED "+token);throw new IllegalStateException("isolated_process_died");}
+            if(!released[0])clean=false;
+            if(!result[0])throw new IllegalStateException(error[0]);
+        }finally{
+            cleanupStart=SystemClock.elapsedRealtime();armed=false;
+            phaseEnd("MEDIACODEC");
+            // Do not start a second producer until the isolated service is unbound.
+            completed.countDown();
+            ui.post(()->{try{if(bound[0])context.unbindService(connection);}catch(RuntimeException e){clean=false;}finally{unbound.countDown();}});
+            if(!unbound.await(5,TimeUnit.SECONDS))clean=false;
+            retire(phase);
+            Log.i("MATLIVE","RELEASE "+token+" mode=MEDIACODEC clean="+clean);
+        }
+    }
     private void media(boolean firstAttempt) throws Exception {
+        if(isolated){isolatedMedia(firstAttempt);return;}
+
         long ctx=0;MediaCodec codec=null;boolean codecStarted=false;Phase phase=new Phase();
         try{
             String name=rockchipCodec();
@@ -267,8 +350,8 @@ final class LivePlayer  {
                     }
                 }
                 if(fallback&&!stop){
-                    if(!clean)throw new IllegalStateException("unsafe_previous_release");
-                    boolean retry=cpu("recover".equals(test)||("normal".equals(test)&&rockchipCodec()!=null));
+                    if(!clean&&!remoteDied)throw new IllegalStateException("unsafe_previous_release");
+                    boolean retry=cpu(!remoteDied&&("recover".equals(test)||("normal".equals(test)&&rockchipCodec()!=null)));
                     if(retry&&!stop){
                         if(!clean)throw new IllegalStateException("unsafe_previous_release");
                         transition("CPU","MEDIACODEC",null);
