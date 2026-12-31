@@ -10,6 +10,7 @@ PKG="test.halab.dashboard.integrated"
 def main():
  p=argparse.ArgumentParser()
  p.add_argument("--out",required=True);p.add_argument("--cgroup",required=True);p.add_argument("--quota",type=int,required=True);p.add_argument("--cycles",type=int,default=10)
+ p.add_argument("--renderer",choices=("texture","surface","isolated"),default="texture")
  p.add_argument("--scenario",choices=("mediacodec","cpu","fault_hw","recover","fault_cpu","normal"),default="mediacodec")
  p.add_argument("--profile",choices=("360p15","720p15","720p25","1080p15","1080p25"),default="360p15")
  a=p.parse_args();out=Path(a.out);out.mkdir(parents=True,exist_ok=True)
@@ -66,7 +67,7 @@ def main():
   adb("shell","am","force-stop",PKG)
   assert "Success" in adb("install","-r","results/apks/dashboard-integrated.apk",timeout=120)
   adb("logcat","-c")
-  launch=adb("shell","am","start","-W","-n",PKG+"/test.halab.dashboard.Panel","--es","base","http://10.0.2.2:8767","--es","run",run,"--es","rtsp",f"rtsp://10.0.2.2:{relay[1]}","--es","decoder_test",a.scenario,"--ei","fixture_width",w,"--ei","fixture_height",h)
+  launch=adb("shell","am","start","-W","-n",PKG+"/test.halab.dashboard.Panel","--es","base","http://10.0.2.2:8767","--es","run",run,"--es","rtsp",f"rtsp://10.0.2.2:{relay[1]}","--es","decoder_test",a.scenario,"--ei","fixture_width",w,"--ei","fixture_height",h,"--ez","hardware_surface",str(a.renderer!="texture").lower(),"--ez","isolated_codec",str(a.renderer=="isolated").lower())
   (out/"launch.txt").write_text(launch);assert "Status: ok" in launch
   if not wait(lambda:jpeg_rounds()>=1,25):raise RuntimeError("initial grid missing")
   time.sleep(3)
@@ -258,3 +259,4 @@ def main():
   stop(origin)
   if Path("results/mediamtx.log").exists():shutil.copyfile("results/mediamtx.log",out/"mediamtx.log")
 if __name__=="__main__":sys.exit(main())
+
