@@ -10,9 +10,9 @@
 #include <libswscale/swscale.h>
 #include <android/native_window_jni.h>
 #include <android/log.h>
-typedef struct { AVFormatContext *fmt; AVBSFContext *bsf; AVPacket *pkt; int video; int64_t deadline, pts; } Input;
+typedef struct { AVFormatContext *fmt; AVBSFContext *bsf; AVPacket *pkt; int video; int64_t deadline, pts; AVCodecParserContext *guard; AVCodecContext *guard_ctx; int width,height; } Input;
 static int interrupt(void *p){Input *x=p;return av_gettime_relative()>x->deadline;}
-static void destroy(Input *x){if(!x)return;av_packet_free(&x->pkt);av_bsf_free(&x->bsf);avformat_close_input(&x->fmt);free(x);}
+static void destroy(Input *x){if(!x)return;if(x->guard)av_parser_close(x->guard);avcodec_free_context(&x->guard_ctx);av_packet_free(&x->pkt);av_bsf_free(&x->bsf);avformat_close_input(&x->fmt);free(x);}
 #define FN(n) Java_test_halab_dashboard_LivePlayer_##n
 JNIEXPORT jlong JNICALL FN(openRtsp)(JNIEnv *e,jclass c,jstring js){
     Input *x=calloc(1,sizeof *x); if(!x)return 0;
@@ -24,14 +24,30 @@ JNIEXPORT jlong JNICALL FN(openRtsp)(JNIEnv *e,jclass c,jstring js){
     if(!u){av_dict_free(&opts);destroy(x);return 0;}
     int rc=avformat_open_input(&x->fmt,u,NULL,&opts);(*e)->ReleaseStringUTFChars(e,js,u);av_dict_free(&opts);
     if(rc<0){destroy(x);return 0;}
+    /* SDP on RK3188 often supplies SPS/PPS but leaves codecpar dimensions unset.
+       Probe a bounded amount before allocating any hardware output buffers. FFmpeg
+       buffers probed packets for av_read_frame; do not throw away the first IDR. */
+    x->fmt->probesize=1048576;
+    x->fmt->max_analyze_duration=1200000;
+    x->deadline=av_gettime_relative()+3000000;
+    int probe=avformat_find_stream_info(x->fmt,NULL);
     x->video=av_find_best_stream(x->fmt,AVMEDIA_TYPE_VIDEO,-1,-1,NULL,0);
     if(x->video<0 || x->fmt->streams[x->video]->codecpar->codec_id!=AV_CODEC_ID_H264){destroy(x);return 0;}
     const AVBitStreamFilter *filter=av_bsf_get_by_name("h264_mp4toannexb");
     if(!filter || av_bsf_alloc(filter,&x->bsf)<0){destroy(x);return 0;}
     AVStream *s=x->fmt->streams[x->video];
+    x->width=s->codecpar->width;x->height=s->codecpar->height;
+    __android_log_print(ANDROID_LOG_INFO,"MATLIVE","RTSP_PROBE rc=%d width=%d height=%d",probe,x->width,x->height);
     if(avcodec_parameters_copy(x->bsf->par_in,s->codecpar)<0){destroy(x);return 0;}
     x->bsf->time_base_in=s->time_base;
     if(av_bsf_init(x->bsf)<0){destroy(x);return 0;}
+    /* Separate lightweight parser for dimensions before each AU reaches MediaCodec.
+       CPU uses next_packet directly, so changing dimensions can still be handled
+       by its own software decoder and window geometry. */
+    x->guard=av_parser_init(AV_CODEC_ID_H264);
+    x->guard_ctx=avcodec_alloc_context3(NULL);
+    if(!x->guard||!x->guard_ctx||avcodec_parameters_to_context(x->guard_ctx,x->bsf->par_out)<0){destroy(x);return 0;}
+    x->guard->flags|=PARSER_FLAG_COMPLETE_FRAMES;
     x->pkt=av_packet_alloc();if(!x->pkt){destroy(x);return 0;}return (jlong)(intptr_t)x;
 }
 static jbyteArray bytes(JNIEnv *e,const uint8_t *p,int n){if(n<=0||n>4194304)return NULL;jbyteArray a=(*e)->NewByteArray(e,n);if(a)(*e)->SetByteArrayRegion(e,a,0,n,(const jbyte*)p);return a;}
@@ -65,12 +81,26 @@ JNIEXPORT jint JNICALL FN(readRtspInto)(JNIEnv *e,jclass c,jlong p,jobject buffe
     if(!dst||cap<=0)return -3;
     if(next_packet(x)<0)return -1;
     int size=x->pkt->size;
+    /* Never submit a changed resolution to an already configured legacy OMX.
+       A new extradata record is also a conservative reason to reopen/fallback. */
+    size_t extra_size=0;
+    if(av_packet_get_side_data(x->pkt,AV_PKT_DATA_NEW_EXTRADATA,&extra_size)&&extra_size){
+        av_packet_unref(x->pkt);return -4;
+    }
+    uint8_t *parsed=NULL;int parsed_size=0;
+    int parsed_rc=av_parser_parse2(x->guard,x->guard_ctx,&parsed,&parsed_size,
+        x->pkt->data,size,x->pkt->pts,x->pkt->dts,x->pkt->pos);
+    int w=x->guard->width,h=x->guard->height;
+    if(parsed_rc<0||((w>0&&h>0)&&(w!=x->width||h!=x->height))){
+        __android_log_print(ANDROID_LOG_WARN,"MATLIVE","STREAM_CHANGE old=%dx%d parsed=%dx%d rc=%d",x->width,x->height,w,h,parsed_rc);
+        av_packet_unref(x->pkt);return -4;
+    }
     if(size<=0||size>cap){__android_log_print(ANDROID_LOG_ERROR,"MATLIVE","PACKET_CAPACITY size=%d capacity=%lld",size,(long long)cap);av_packet_unref(x->pkt);return -2;}
     memcpy(dst,x->pkt->data,size);
     av_packet_unref(x->pkt);return size;
 }
-JNIEXPORT jint JNICALL FN(widthRtsp)(JNIEnv *e,jclass c,jlong p){Input *x=(Input*)(intptr_t)p;return x->fmt->streams[x->video]->codecpar->width;}
-JNIEXPORT jint JNICALL FN(heightRtsp)(JNIEnv *e,jclass c,jlong p){Input *x=(Input*)(intptr_t)p;return x->fmt->streams[x->video]->codecpar->height;}
+JNIEXPORT jint JNICALL FN(widthRtsp)(JNIEnv *e,jclass c,jlong p){Input *x=(Input*)(intptr_t)p;return x->width;}
+JNIEXPORT jint JNICALL FN(heightRtsp)(JNIEnv *e,jclass c,jlong p){Input *x=(Input*)(intptr_t)p;return x->height;}
 JNIEXPORT void JNICALL FN(closeRtsp)(JNIEnv *e,jclass c,jlong p){Input *x=(Input*)(intptr_t)p;x->deadline=av_gettime_relative()+1000000;destroy(x);}
 
 
@@ -148,3 +178,4 @@ JNIEXPORT jint JNICALL FN(stepCpu)(JNIEnv *e,jclass c,jlong p){
     return rc<0?-4:0;
 }
 JNIEXPORT void JNICALL FN(closeCpu)(JNIEnv *e,jclass c,jlong p){cpu_destroy((Cpu*)(intptr_t)p);}
+
