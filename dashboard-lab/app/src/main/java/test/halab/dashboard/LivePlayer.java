@@ -189,7 +189,7 @@ final class LivePlayer  {
         }
         begin("MEDIACODEC",name);
         final String decoder=name;
-        final Messenger client=new Messenger(new Handler(){
+        final Messenger client=new Messenger(new Handler(ui.getLooper()){
             @Override public void handleMessage(Message msg){
                 if(completed.getCount()==0)return;
                 if(msg.what==CodecWorkerService.FRAME){
