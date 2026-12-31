@@ -67,6 +67,11 @@ for quota in 200 100; do
   if [[ "$quota" == 100 ]]; then order=(hybrid canvas views lite webview gecko); fi
   python3 measure.py --kind X86_API19_PROXY --serial emulator-5554 --base http://10.0.2.2:8767 --apks results/apks --out "results/quota-$quota" --quota "$quota" --cgroup "$CG" --modes "${order[@]}" || status=1
   python3 integrated_measure.py --out "results/integrated-$quota" --quota "$quota" --cgroup "$CG" || status=1
+  # New renderer candidates: independent evidence; do not conflate output
+  # submissions with optical display FPS. Short regression before full matrix.
+  for renderer in surface isolated; do
+    python3 integrated_measure.py --out "results/integrated-$quota-$renderer-720p15" --quota "$quota" --cgroup "$CG" --profile 720p15 --renderer "$renderer" --cycles 2 || status=1
+  done
   # Same five H.264 profiles as native-engine qualification, 10 cycles each.
   for profile in 720p15 720p25 1080p15 1080p25; do
     python3 integrated_measure.py --out "results/integrated-$quota-$profile" --quota "$quota" --cgroup "$CG" --profile "$profile" || status=1
@@ -78,6 +83,7 @@ for quota in 200 100; do
   done
 done
 exit "$status"
+
 
 
 
