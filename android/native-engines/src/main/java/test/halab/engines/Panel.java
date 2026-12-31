@@ -21,6 +21,7 @@ public class Panel extends Activity {
     private int frames, base, submittedBase;
     private final AtomicInteger submitted=new AtomicInteger();
     private boolean comparison, ownsSurface;
+    private long fixtureHoldMs=4000;
     private long windowStartNs;
     private String mode, url, token; private volatile String name="unknown";
     private Surface surface; private Engine engine; private Thread worker;
@@ -37,6 +38,9 @@ public class Panel extends Activity {
         mode=getIntent().getStringExtra("mode");url=getIntent().getStringExtra("url");token=getIntent().getStringExtra("token");
         started=SystemClock.elapsedRealtime();
         comparison=getIntent().getBooleanExtra("compare_surface",false);
+        int requestedHold=getIntent().getIntExtra("fixture_hold_seconds",4);
+        if(requestedHold<3||requestedHold>3600){finish();return;}
+        fixtureHoldMs=1000L*requestedHold;
         if("ffmpeg_surface".equals(mode)){
             SurfaceView sv=new SurfaceView(this);
             sv.getHolder().addCallback(new SurfaceHolder.Callback(){
@@ -55,7 +59,7 @@ public class Panel extends Activity {
             public boolean onSurfaceTextureDestroyed(SurfaceTexture t){if(comparison&&!ended)done("surface_destroyed");return true;}
             public void onSurfaceTextureUpdated(SurfaceTexture t){
                 if(ended)return;frames++;
-                if(!comparison&&first==0){first=SystemClock.elapsedRealtime();h.postDelayed(()->{base=frames;measureStart=SystemClock.elapsedRealtime();h.postDelayed(()->done("played"),4000);},1000);}
+                if(!comparison&&first==0){first=SystemClock.elapsedRealtime();h.postDelayed(()->{base=frames;measureStart=SystemClock.elapsedRealtime();h.postDelayed(()->done("played"),fixtureHoldMs);},1000);}
             }
         });
         setContentView(tv);
@@ -83,7 +87,7 @@ public class Panel extends Activity {
                     base=frames;submittedBase=submitted.get();
                     windowStartNs=System.nanoTime();measureStart=SystemClock.elapsedRealtime();
                     Log.i("HALABENG","WINDOW_START "+token+" "+windowStartNs);
-                    h.postDelayed(()->done("played"),4000);
+                    h.postDelayed(()->done("played"),fixtureHoldMs);
                 },1000);
             });
         }
