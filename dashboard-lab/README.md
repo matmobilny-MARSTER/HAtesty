@@ -35,3 +35,22 @@ Artifacts: `fallback-200-fault_hw/logcat.txt` recorded CPU_POSTED/PRESENT but no
 ## Sized + ARMv7 NEON integrated candidate
 
 Transfer the bounded input-size policy from run 52728050136 (FFmpeg Sized 50/50 at 200% and 20/50 at 100%; x86 software OMX, not VPU). Use actual RTSP dimensions when known; only explicit CI fixture dimensions for synthetic proxy scenarios. Unknown physical stream dimensions fail over to independent FFmpeg CPU rather than fabricating a size. Log requested and actual codec buffer sizes, validate actual decoded crop geometry, and retain all prior lifecycle/dashboard gates. Five H.264 profiles, 10 cycles per profile per quota (100 planned; fail-fast on invalid lifecycle), with >=90% source FPS; existing fault injection sequences retained. The independent ARMv7 build enables FFmpeg assembler, NEON and runtime CPU detection, checks generated config, and logs runtime NEON support on ARM. The x86 proxy remains assembly-disabled to preserve the control configuration. ARM ELF compilation and x86 tests do not establish physical VPU or NEON performance; validate on Philips via ADB before any production change. Public standard ubuntu-24.04 runner only.
+
+
+## Physical Philips 720p crash correction (experimental branch)
+Physical log: ABuffer::setRange 1382400 > 353280, SIGABRT in CodecLooper.
+Prior 640x360 fallback was not safe when codecpar omitted dimensions.
+Probe bounded RTSP stream info before MediaCodec configuration; reject
+unknown/mismatched dimensions, check requested and actual encoded input
+capacity, guard parsed H264 access units against geometry changes before
+submission, and validate output crop. A stream change requests controlled
+fallback/reopen, not in-place OMX resizing. Parser coverage and vendor
+behavior still require physical validation. Error-path cleanup duration is
+measured separately from user-request-to-close. SurfaceView is opt-in and
+uses output-submission proxy; TextureView remains the control. A further
+opt-in isolated MediaCodec service runs in :video; confirmed binder death
+permits CPU fallback but is not classified as graceful release. CPU decoding
+continues independently in the dashboard process. A blocked service without
+confirmed death fails closed; no competing decoder is started. Test
+process death using explicit lab fault_process mode only. No raw device
+logs or identifiers in repository.
