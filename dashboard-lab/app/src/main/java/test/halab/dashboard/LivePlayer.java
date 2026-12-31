@@ -11,6 +11,8 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 import android.view.TextureView;
+import android.view.SurfaceView;
+import android.view.SurfaceHolder;
 import android.widget.FrameLayout;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -25,10 +27,11 @@ final class LivePlayer  {
     private final Handler ui=new Handler();
     private final String url,cpuUrl,token,test;
     private final int fixtureWidth,fixtureHeight;
+    private final boolean hardwareSurface;
     private final Finished finished;
     private final long opened=SystemClock.elapsedRealtime();
     private volatile boolean stop,started;
-    private volatile long closing,phaseStart,phaseLast,phaseFirst;
+    private volatile long closing,phaseStart,phaseLast,phaseFirst,cleanupStart;
     private volatile int phaseFrames;
     private volatile boolean armed;
     private long first,last; private int frames;
@@ -46,9 +49,9 @@ final class LivePlayer  {
     private static native int stepCpu(long ctx);
     private static native void closeCpu(long ctx);
 
-    LivePlayer(Context context,String url,String cpuUrl,String token,String test,int fixtureWidth,int fixtureHeight,Finished finished){
+    LivePlayer(Context context,String url,String cpuUrl,String token,String test,int fixtureWidth,int fixtureHeight,boolean hardwareSurface,Finished finished){
         this.url=url;this.cpuUrl=cpuUrl;this.token=token;this.test=test==null?"normal":test;this.finished=finished;
-        this.fixtureWidth=fixtureWidth;this.fixtureHeight=fixtureHeight;
+        this.fixtureWidth=fixtureWidth;this.fixtureHeight=fixtureHeight;this.hardwareSurface=hardwareSurface;
         view=new FrameLayout(context);
     }
     void start(){
@@ -63,9 +66,9 @@ final class LivePlayer  {
     }
     /** Each producer gets its own fresh BufferQueue. The UI owns view/texture
      * attachment, the worker owns decoder/RTSP; retire only after both close. */
-    private final class Phase implements TextureView.SurfaceTextureListener {
+    private final class Phase implements TextureView.SurfaceTextureListener, SurfaceHolder.Callback {
         final CountDownLatch ready=new CountDownLatch(1);
-        TextureView texture; Surface surface; SurfaceTexture detached;
+        TextureView texture; SurfaceView surfaceView; Surface surface; SurfaceTexture detached;
         boolean retiring;
         @Override public void onSurfaceTextureAvailable(SurfaceTexture t,int w,int h){
             if(retiring||stop||active!=this){ready.countDown();return;}
@@ -76,7 +79,16 @@ final class LivePlayer  {
             if(retiring)return true;
             detached=t;requestStop();ready.countDown();return false;
         }
-        @Override public void onSurfaceTextureUpdated(SurfaceTexture t){
+        @Override public void surfaceCreated(SurfaceHolder holder){
+            if(!retiring&&!stop&&active==this)surface=holder.getSurface();
+            ready.countDown();
+        }
+        @Override public void surfaceChanged(SurfaceHolder holder,int format,int w,int h){}
+        @Override public void surfaceDestroyed(SurfaceHolder holder){
+            if(!retiring&&active==this){requestStop();ready.countDown();}
+        }
+        @Override public void onSurfaceTextureUpdated(SurfaceTexture t){recordFrame();}
+        void recordFrame(){
             if(active!=this||stop||!armed||retiring)return;
             long now=SystemClock.elapsedRealtime();frames++;last=now;
             if(first==0){first=now;Log.i("MATLIVE","FIRST "+token+" startup_ms="+(first-opened)+" codec="+codecName);}
@@ -88,9 +100,17 @@ final class LivePlayer  {
         active=p;
         ui.post(()->{
             if(stop||active!=p){p.ready.countDown();return;}
-            p.texture=new TextureView(view.getContext());
-            p.texture.setSurfaceTextureListener(p);
-            view.addView(p.texture,new FrameLayout.LayoutParams(-1,-1));
+            if(hardwareSurface&&"MEDIACODEC".equals(mode)){
+                p.surfaceView=new SurfaceView(view.getContext());
+                p.surfaceView.getHolder().addCallback(p);
+                view.addView(p.surfaceView,new FrameLayout.LayoutParams(-1,-1));
+                Log.i("MATLIVE","PRESENT_SOURCE "+token+" output_submission_proxy");
+            }else{
+                p.texture=new TextureView(view.getContext());
+                p.texture.setSurfaceTextureListener(p);
+                view.addView(p.texture,new FrameLayout.LayoutParams(-1,-1));
+                Log.i("MATLIVE","PRESENT_SOURCE "+token+" texture_update_proxy");
+            }
         });
         long until=SystemClock.elapsedRealtime()+5000;
         while(!stop&&SystemClock.elapsedRealtime()<until){
@@ -109,7 +129,8 @@ final class LivePlayer  {
         ui.post(()->{
             try{
                 p.retiring=true;
-                if(p.surface!=null){p.surface.release();p.surface=null;}
+                if(p.surface!=null){if(p.surfaceView==null)p.surface.release();p.surface=null;}
+                if(p.surfaceView!=null){p.surfaceView.getHolder().removeCallback(p);view.removeView(p.surfaceView);p.surfaceView=null;}
                 if(p.texture!=null){view.removeView(p.texture);p.texture=null;}
                 if(p.detached!=null){p.detached.release();p.detached=null;}
                 if(active==p)active=null;
@@ -152,14 +173,11 @@ final class LivePlayer  {
             ctx=openRtsp(url);if(ctx==0)throw new IllegalStateException("rtsp_open");
             if(stop)return;
             int w=widthRtsp(ctx),h=heightRtsp(ctx);
-            // Only explicit synthetic fixture dimensions may substitute absent RTSP metadata.
-            if(w<=0||h<=0){
-                if(!proxyMediaCodec()||fixtureWidth<=0||fixtureHeight<=0)
-                    throw new IllegalStateException("unknown_stream_dimensions");
-                w=fixtureWidth;h=fixtureHeight;
-                Log.i("MATLIVE","DIMENSIONS_FROM_FIXTURE "+token+" "+w+"x"+h);
-            }
+            // On physical hardware, never configure OMX on guessed geometry.
+            if(w<=0||h<=0)throw new IllegalStateException("unknown_stream_dimensions");
             if(w>1920||h>1080)throw new IllegalStateException("unqualified_stream_dimensions");
+            if(fixtureWidth>0&&fixtureHeight>0&&(w!=fixtureWidth||h!=fixtureHeight))
+                throw new IllegalStateException("fixture_dimensions_mismatch_"+w+"x"+h);
             int requested=w*h<=640*360?262144:w*h<=1280*720?524288:1048576;
             MediaFormat f=MediaFormat.createVideoFormat("video/avc",w,h);
             f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE,requested);
@@ -180,21 +198,23 @@ final class LivePlayer  {
                     if(!buf.isDirect())throw new IllegalStateException("direct_buffer");
                     if(!capacityLogged){Log.i("MATLIVE","INPUT_CAPACITY "+token+" actual="+buf.capacity());capacityLogged=true;}
                     int len=readRtspInto(ctx,buf);
-                    if(len<=0){if(stop)break;throw new IllegalStateException("packet_read_"+len+" capacity="+buf.capacity());}
+                    if(len<=0){if(stop)break;throw new IllegalStateException(len==-4?"stream_change_before_submit":"packet_read_"+len+" capacity="+buf.capacity());}
                     direct=true;
                     codec.queueInputBuffer(index,0,len,Math.max(0,ptsRtsp(ctx)),0);
                 }
                 int out=codec.dequeueOutputBuffer(info,10000);
-                if(out>=0){boolean render=info.size>0;codec.releaseOutputBuffer(out,render);if(render)armed=true;}
+                if(out>=0){boolean render=info.size>0;codec.releaseOutputBuffer(out,render);if(render){armed=true;if(hardwareSurface)ui.post(phase::recordFrame);}}
                 else if(out==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){
                     MediaFormat output=codec.getOutputFormat();
                     int ow=output.getInteger(MediaFormat.KEY_WIDTH),oh=output.getInteger(MediaFormat.KEY_HEIGHT);
                     if(output.containsKey("crop-left")&&output.containsKey("crop-right"))ow=output.getInteger("crop-right")-output.getInteger("crop-left")+1;
                     if(output.containsKey("crop-top")&&output.containsKey("crop-bottom"))oh=output.getInteger("crop-bottom")-output.getInteger("crop-top")+1;
                     Log.i("MATLIVE","OUTPUT_SIZE "+token+" width="+ow+" height="+oh);
+                    if(ow!=w||oh!=h)throw new IllegalStateException("output_geometry_mismatch");
                 }
             }
         }finally{
+            cleanupStart=SystemClock.elapsedRealtime();
             armed=false;
             if(codec!=null){
                 phaseEnd("MEDIACODEC");
@@ -223,6 +243,7 @@ final class LivePlayer  {
             }
             return false;
         }finally{
+            cleanupStart=SystemClock.elapsedRealtime();
             armed=false;
             phaseEnd("CPU");
             if(ctx!=0)try{Log.i("MATLIVE","CPU_CLOSE_BEGIN "+token);closeCpu(ctx);Log.i("MATLIVE","CPU_CLOSE_END "+token); }catch(Exception e){clean=false;Log.e("MATLIVE","CPU close",e);}
@@ -269,8 +290,9 @@ final class LivePlayer  {
             long now=SystemClock.elapsedRealtime();
             double fps=first>0&&last>first?(frames-1)*1000.0/(last-first):0;
             Log.i("MATLIVE","END "+token+" reason="+reason+" fps="+fps+" frames="+frames+
-                " release_ms="+(closing==0?-1:now-closing)+" clean="+clean+" direct="+direct+" codec="+codecName);
+                " release_ms="+(closing>0?now-closing:cleanupStart>0?now-cleanupStart:-1)+" clean="+clean+" direct="+direct+" codec="+codecName);
             finished.done(this);
         });
     }
 }
+
