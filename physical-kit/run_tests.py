@@ -7,11 +7,12 @@ p=argparse.ArgumentParser()
 p.add_argument('--adb',required=True);p.add_argument('--serial',required=True);p.add_argument('--ip',required=True)
 p.add_argument('--ffmpeg',required=True);p.add_argument('--mediamtx',required=True)
 p.add_argument('--profile',choices=SIZES,default='360')
-p.add_argument('--mode',choices=['preflight','hybrid','normal','cpu','fault_hw','recover','fault_cpu','ffmpeg_surface','ffmpeg_sized'],default='normal')
-p.add_argument('--renderer',choices=['texture','surface'],default='texture')
+p.add_argument('--mode',choices=['preflight','hybrid','normal','cpu','fault_hw','recover','fault_cpu','fault_process','ffmpeg_surface','ffmpeg_sized'],default='normal')
+p.add_argument('--renderer',choices=['texture','surface','isolated'],default='texture')
 p.add_argument('--cycles',type=int,default=2);p.add_argument('--hold',type=int,default=5);p.add_argument('--out',default='')
 a=p.parse_args()
 if not 1<=a.cycles<=100 or not 3<=a.hold<=3600:p.error('cycles 1..100, hold 3..3600 seconds')
+if a.mode=='fault_process' and a.renderer!='isolated':p.error('fault_process requires --renderer isolated')
 if a.mode=='cpu' and a.profile!='360':p.error('CPU reference uses 360p; main >360 tests normal fallback at 360p')
 out=pathlib.Path(a.out or str(ROOT/'results'/(time.strftime('%Y%m%d-%H%M%S')+'-'+a.mode+'-'+a.profile)))
 out.mkdir(parents=True,exist_ok=False)
@@ -53,6 +54,7 @@ def sample(pkg,phase,cycle):
  rows=[]
  for line in adb('shell','ps').splitlines():
   f=line.split()
+  if f:f[-1]=f[-1].rsplit('/',1)[-1]
   if len(f)<3 or not f[1].isdigit() or not (f[-1]==pkg or f[-1].startswith(pkg+':') or f[-1] in ('mediaserver','surfaceflinger')):continue
   pid=f[1];r={'cycle':cycle,'phase':phase,'t_monotonic':time.monotonic(),'name':f[-1],'pid':pid,'total_ticks':total,'process_ticks':None,'start_ticks':None,'pss_kib':None}
   try:
@@ -137,7 +139,7 @@ try:
   hybrid=a.mode=='hybrid';pkg='test.halab.dashboard.'+('hybrid' if hybrid else 'integrated')
   run='physical-'+uuid.uuid4().hex[:12]
   extras=['--es','base','http://'+a.ip+':8767','--es','run',run]
-  if not hybrid:extras+=['--ei','fixture_width',SIZES[a.profile][0],'--ei','fixture_height',SIZES[a.profile][1],'--ez','hardware_surface',str(a.renderer=='surface').lower(),'--es','rtsp','rtsp://'+a.ip+':8554','--es','rtsp_cpu','rtsp://'+a.ip+(':'+'8554' if a.profile=='360' else ':8555'),'--es','decoder_test',a.mode]
+  if not hybrid:extras+=['--ei','fixture_width',SIZES[a.profile][0],'--ei','fixture_height',SIZES[a.profile][1],'--ez','hardware_surface',str(a.renderer!='texture').lower(),'--ez','isolated_codec',str(a.renderer=='isolated').lower(),'--es','rtsp','rtsp://'+a.ip+':8554','--es','rtsp_cpu','rtsp://'+a.ip+(':'+'8554' if a.profile=='360' else ':8555'),'--es','decoder_test',a.mode]
   launch_apk('dashboard-'+('hybrid' if hybrid else 'integrated')+'.apk',pkg,'test.halab.dashboard.Panel',extras)
   def report():return get('/report?run='+run)
   def jpeg():return sum(e['kind']=='jpeg_drawn' for e in report()['events'])
@@ -165,7 +167,7 @@ try:
       modes=re.findall(r'PRESENT '+re.escape(token)+r' mode=(\S+) codec=(\S+) phase_ms=(\d+)',L)
       end=re.search(r'(?m)\bMATLIVE\s*:\s*END '+re.escape(token)+r' reason=(\S+) fps=([\d.]+) frames=(\d+) release_ms=(-?\d+) clean=(\w+) direct=(\w+) codec=(\S+)',L)
       return L,modes,end
-     expected={'normal':['MEDIACODEC'],'cpu':['CPU'],'fault_hw':['MEDIACODEC','CPU'],'recover':['MEDIACODEC','CPU','MEDIACODEC'],'fault_cpu':['MEDIACODEC','CPU']}[a.mode]
+     expected={'normal':['MEDIACODEC'],'cpu':['CPU'],'fault_hw':['MEDIACODEC','CPU'],'recover':['MEDIACODEC','CPU','MEDIACODEC'],'fault_cpu':['MEDIACODEC','CPU'],'fault_process':['MEDIACODEC','CPU']}[a.mode]
      while time.monotonic()-t<35:
       L,modes,end=phase_data();readers(camera,observed)
       if end or (modes and (expected is None or [x[0] for x in modes]==expected)):break
@@ -175,6 +177,14 @@ try:
       save(f'cycle-{i}-no-present-logcat.txt',adb('logcat','-d','-v','threadtime',check=False));screenshot(f'cycle-{i}-no-present.png');raise RuntimeError('No PRESENT marker')
      row['live_touch_ms']=None if a.mode=='fault_cpu' else toggle()
      if a.mode!='fault_cpu' and not end:
+      if i==1:
+       processes=adb('shell','ps',check=False);save('live-processes.txt',processes)
+       save('live-device-nodes.txt',adb('shell','ls','-l','/dev',check=False))
+       for line in processes.splitlines():
+        fields=line.split()
+        if len(fields)>2 and fields[1].isdigit() and (fields[-1].rsplit('/',1)[-1] in ('mediaserver','surfaceflinger') or fields[-1].startswith(pkg)):
+         save('live-fd-'+fields[1]+'.txt',adb('shell','ls','-l','/proc/'+fields[1]+'/fd',check=False))
+       save('live-kernel.txt',adb('shell','dmesg',check=False))
       until_t=time.monotonic()+a.hold
       while time.monotonic()<until_t:
        L,modes,end=phase_data();readers(camera,observed);sample(pkg,'live',i)
@@ -209,6 +219,9 @@ try:
       expected_dim=tuple(map(str,SIZES[a.profile]))
       row['hardware_gate']=row['hardware_candidate'] and bool(row['input_dimensions']) and all(tuple(x[:2])==expected_dim for x in row['input_dimensions']) and bool(row['output_dimensions']) and all(tuple(x)==expected_dim for x in row['output_dimensions'])
       row['pass'] &= row['hardware_gate']
+     if a.mode=='fault_process':
+      row['process_death_confirmed']='INJECT_PROCESS_DEATH '+token in L and 'ISOLATED_PROCESS_DIED '+token in L
+      row['pass']=all([row['process_death_confirmed'],sequence_ok,cpu_ok,not row['clean'],row['reason']=='closed',row['grid_returned'],row['reader_cleared'],row['jpeg_resumed'],row['grid_touch_ms'] is not None,cap_ok,row['startup_ms'] is not None,row['startup_ms']<=8000,0<=row['release_ms']<=8000,row['live_touch_ms'] is not None])
      if a.mode=='fault_cpu':row['pass'] &= 0<=row['release_ms']<=8000
      if a.mode in ('normal','cpu'):
       row['fps_gate_15fps']=row['fps_proxy']>=13.5;row['pass'] &= row['fps_gate_15fps'] and row['release_ms']<=3000
