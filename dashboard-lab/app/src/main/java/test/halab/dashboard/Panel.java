@@ -108,7 +108,7 @@ public final class Panel extends Activity {
    liveActive=true;final int id=++liveSeq;final String token=query+" cycle="+id;
    String cpuBase=getIntent().getStringExtra("rtsp_cpu");
    if(cpuBase==null||!cpuBase.matches("rtsp://[0-9.]+:[0-9]+"))cpuBase=rtspBase;
-   player=new LivePlayer(this,rtspBase+"/cam"+camera,cpuBase+"/cam"+camera,token,getIntent().getStringExtra("decoder_test"),getIntent().getIntExtra("fixture_width",0),getIntent().getIntExtra("fixture_height",0),getIntent().getBooleanExtra("hardware_surface",false),p->{
+   player=new LivePlayer(this,rtspBase+"/cam"+camera,cpuBase+"/cam"+camera,token,getIntent().getStringExtra("decoder_test"),getIntent().getIntExtra("fixture_width",0),getIntent().getIntExtra("fixture_height",0),getIntent().getBooleanExtra("hardware_surface",false),getIntent().getBooleanExtra("isolated_codec",false),p->{
      if(player!=p)return;
      if(!stopped){((HybridLayout)root).hidePlayer(p);player=null;liveActive=false;nextJpeg=0;canvas.invalidate();android.util.Log.i("MATLIVE","GRID "+token);}
    });
