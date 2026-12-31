@@ -1,0 +1,45 @@
+name: Philips API19 buffer recovery (lab only)
+on:
+  push:
+    branches: ['lab/philips-720-buffer-recovery']
+    paths: ['dashboard-lab/**','physical-kit/**','.github/workflows/philips-720-recovery.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: philips-720-buffer-recovery
+  cancel-in-progress: false
+jobs:
+  build-and-proxy:
+    if: github.repository == 'matmobilny-MARSTER/HAtesty' && github.event.repository.private == false && github.ref == 'refs/heads/lab/philips-720-buffer-recovery'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m py_compile dashboard-lab/integrated_measure.py physical-kit/run_tests.py
+          bash -n dashboard-lab/run-ci.sh
+          pwsh -NoProfile -Command '$t=$null;$e=$null;[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD "physical-kit/Start-Test.ps1"),[ref]$t,[ref]$e)|Out-Null;if($e){$e;exit 1}'
+      - run: bash dashboard-lab/build.sh
+      - name: Prepare physical candidate (not physically qualified)
+        run: |
+          mkdir -p update/apks
+          cp dashboard-lab/results/apks/dashboard-integrated.apk update/apks/
+          cp physical-kit/{run_tests.py,Start-Test.ps1,UPDATE-README.txt} update/
+          (cd update && sha256sum apks/dashboard-integrated.apk run_tests.py Start-Test.ps1 > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Philips-720-recovery-BUILD-ONLY
+          path: update/
+          retention-days: 7
+      - run: bash dashboard-lab/run-ci.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Philips-720-recovery-X86-PROXY
+          path: |
+            dashboard-lab/results/
+            !dashboard-lab/results/apks/
+          retention-days: 7
