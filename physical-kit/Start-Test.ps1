@@ -1,11 +1,11 @@
 param(
  [string]$IP="",
  [string]$Serial="",
- [ValidateSet("preflight","hybrid","normal","cpu","fault_hw","recover","fault_cpu","ffmpeg_surface","ffmpeg_sized")][string]$Mode="normal",
+ [ValidateSet("preflight","hybrid","normal","cpu","fault_hw","recover","fault_cpu","fault_process","ffmpeg_surface","ffmpeg_sized")][string]$Mode="normal",
  [ValidateSet("360","720","1080")][string]$Profile="360",
  [ValidateRange(1,100)][int]$Cycles=2,
  [ValidateRange(3,3600)][int]$Hold=5,
- [ValidateSet("texture","surface")][string]$Renderer="texture"
+ [ValidateSet("texture","surface","isolated")][string]$Renderer="texture"
 )
 $ErrorActionPreference="Stop"
 Set-Location $PSScriptRoot
